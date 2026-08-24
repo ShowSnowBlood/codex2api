@@ -50,7 +50,8 @@ pipeline {
       steps {
         sh '''#!/usr/bin/env bash
           set -Eeuo pipefail
-          sudo -n /usr/local/sbin/deploy-codex2api-main "$GIT_COMMIT" \
+          COMMIT=$(git rev-parse HEAD)
+          sudo -n /usr/local/sbin/deploy-codex2api-main "$COMMIT" \
             | tee deployment-report.txt
         '''
       }
@@ -60,7 +61,8 @@ pipeline {
       steps {
         sh '''#!/usr/bin/env bash
           set -Eeuo pipefail
-          test "$(git -C /opt/codex2api rev-parse HEAD)" = "$GIT_COMMIT"
+          COMMIT=$(git rev-parse HEAD)
+          test "$(git -C /opt/codex2api rev-parse HEAD)" = "$COMMIT"
           curl -fsS https://codex2api.dstopology.com/health \
             | tee production-health.json
           grep -q '"status":"ok"' production-health.json
