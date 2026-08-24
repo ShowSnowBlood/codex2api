@@ -464,39 +464,104 @@ func shouldValidateGPTImage2Size(model string) bool {
 	return strings.EqualFold(strings.TrimSpace(toolModel), defaultImagesToolModel)
 }
 
-func validateGPTImage2Size(size string) error {
+func validateGPTImage2SizeRules(size string, requireMultipleOf16 bool) (int, int, bool, error) {
 	raw := strings.TrimSpace(size)
 	if raw == "" || strings.EqualFold(raw, "auto") {
-		return nil
+		return 0, 0, false, nil
 	}
 
 	parts := strings.Split(strings.ToLower(raw), "x")
 	if len(parts) != 2 {
-		return fmt.Errorf("image size %q must use WIDTHxHEIGHT format or auto", raw)
+		return 0, 0, false, fmt.Errorf("image size %q must use WIDTHxHEIGHT format or auto", raw)
 	}
 	width, err := strconv.Atoi(strings.TrimSpace(parts[0]))
 	if err != nil || width <= 0 {
-		return fmt.Errorf("image size %q has invalid width", raw)
+		return 0, 0, false, fmt.Errorf("image size %q has invalid width", raw)
 	}
 	height, err := strconv.Atoi(strings.TrimSpace(parts[1]))
 	if err != nil || height <= 0 {
-		return fmt.Errorf("image size %q has invalid height", raw)
+		return 0, 0, false, fmt.Errorf("image size %q has invalid height", raw)
 	}
-	if width%16 != 0 || height%16 != 0 {
-		return fmt.Errorf("image size %q is invalid: width and height must be multiples of 16", raw)
+	if requireMultipleOf16 && (width%16 != 0 || height%16 != 0) {
+		return 0, 0, false, fmt.Errorf("image size %q is invalid: width and height must be multiples of 16", raw)
+	}
+	// Bound each dimension before multiplying so hostile, but parseable, values
+	// cannot overflow int64 and bypass the total-pixel limit.
+	if int64(width) > maxGPTImage2Pixels || int64(height) > maxGPTImage2Pixels {
+		return 0, 0, false, fmt.Errorf("image size %q is invalid: dimensions exceed max pixel budget %d", raw, maxGPTImage2Pixels)
 	}
 	pixels := int64(width) * int64(height)
 	if pixels > maxGPTImage2Pixels {
-		return fmt.Errorf("image size %q is invalid: total pixels %d exceeds max %d", raw, pixels, maxGPTImage2Pixels)
+		return 0, 0, false, fmt.Errorf("image size %q is invalid: total pixels %d exceeds max %d", raw, pixels, maxGPTImage2Pixels)
 	}
 	longSide, shortSide := width, height
 	if height > width {
 		longSide, shortSide = height, width
 	}
 	if int64(longSide) > int64(shortSide)*3 {
-		return fmt.Errorf("image size %q is invalid: aspect ratio must not exceed 3:1", raw)
+		return 0, 0, false, fmt.Errorf("image size %q is invalid: aspect ratio must not exceed 3:1", raw)
 	}
-	return nil
+	return width, height, true, nil
+}
+
+func validateGPTImage2Size(size string) error {
+	_, _, _, err := validateGPTImage2SizeRules(size, true)
+	return err
+}
+
+func firstImageGenerationToolIndex(body []byte) int {
+	tools := gjson.GetBytes(body, "tools")
+	if !tools.Exists() || !tools.IsArray() {
+		return -1
+	}
+	for index, tool := range tools.Array() {
+		if strings.TrimSpace(tool.Get("type").String()) == "image_generation" {
+			return index
+		}
+	}
+	return -1
+}
+
+// preparePublicImagesRequest separates the caller's exact output canvas from
+// the size sent upstream. GPT Image 2 requires multiples of 16, while the
+// OpenAI-compatible Images API commonly receives display sizes such as
+// 1920x1080. The upstream request is rounded up and the original canvas stays
+// on the post-processing plan.
+func preparePublicImagesRequest(requestModel, originalModel string, responsesBody []byte, explicitSize string) ([]byte, imageUpscalePlan, error) {
+	plan := imageUpscalePlanForRequest(requestModel, originalModel, responsesBody, explicitSize)
+	explicitSize = strings.TrimSpace(explicitSize)
+	if explicitSize == "" || strings.EqualFold(explicitSize, "auto") {
+		return responsesBody, plan, nil
+	}
+
+	toolIndex := firstImageGenerationToolIndex(responsesBody)
+	if toolIndex < 0 {
+		return responsesBody, plan, nil
+	}
+	toolPath := fmt.Sprintf("tools.%d", toolIndex)
+	if !shouldValidateGPTImage2Size(gjson.GetBytes(responsesBody, toolPath+".model").String()) {
+		return responsesBody, plan, nil
+	}
+
+	width, height, exact, err := validateGPTImage2SizeRules(explicitSize, false)
+	if err != nil {
+		return nil, imageUpscalePlan{}, err
+	}
+	if !exact {
+		return responsesBody, plan, nil
+	}
+	const quantum = 16
+	upstreamWidth := ((width + quantum - 1) / quantum) * quantum
+	upstreamHeight := ((height + quantum - 1) / quantum) * quantum
+	upstreamSize := fmt.Sprintf("%dx%d", upstreamWidth, upstreamHeight)
+	if err := validateGPTImage2Size(upstreamSize); err != nil {
+		return nil, imageUpscalePlan{}, err
+	}
+	responsesBody, err = sjson.SetBytes(responsesBody, toolPath+".size", upstreamSize)
+	if err != nil {
+		return nil, imageUpscalePlan{}, err
+	}
+	return responsesBody, plan, nil
 }
 
 func validateResponsesImageGenerationSizes(body []byte) error {
@@ -1091,7 +1156,7 @@ func (h *Handler) ImagesGenerations(c *gin.Context) {
 	tool = setDefaultImageToolSize(tool, defaultSize)
 
 	responsesBody := buildImagesResponsesRequest(promptForRequest, nil, tool)
-	h.forwardImagesRequest(c, "/v1/images/generations", imageModel, requestModel, logEffectiveModel, responsesBody, responseFormat, "image_generation", stream)
+	h.forwardImagesRequest(c, "/v1/images/generations", imageModel, requestModel, logEffectiveModel, responsesBody, responseFormat, "image_generation", stream, gjson.GetBytes(rawBody, "size").String())
 }
 
 func (h *Handler) ImagesEdits(c *gin.Context) {
@@ -1210,7 +1275,7 @@ func (h *Handler) imagesEditsFromMultipart(c *gin.Context) {
 	}
 	tool := buildImagesEditToolFromForm(c, imageModel, maskDataURL)
 	responsesBody := buildImagesResponsesRequest(promptForRequest, images, tool)
-	h.forwardImagesRequest(c, "/v1/images/edits", imageModel, requestModel, logEffectiveModel, responsesBody, responseFormat, "image_edit", stream)
+	h.forwardImagesRequest(c, "/v1/images/edits", imageModel, requestModel, logEffectiveModel, responsesBody, responseFormat, "image_edit", stream, c.PostForm("size"))
 }
 
 // captureSignedMultipartIngress preserves the exact wire body for NewAPI HMAC
@@ -1366,7 +1431,7 @@ func (h *Handler) imagesEditsFromJSON(c *gin.Context) {
 	tool = setDefaultImageToolSize(tool, defaultSize)
 
 	responsesBody := buildImagesResponsesRequest(promptForRequest, images, tool)
-	h.forwardImagesRequest(c, "/v1/images/edits", imageModel, requestModel, logEffectiveModel, responsesBody, responseFormat, "image_edit", stream)
+	h.forwardImagesRequest(c, "/v1/images/edits", imageModel, requestModel, logEffectiveModel, responsesBody, responseFormat, "image_edit", stream, gjson.GetBytes(rawBody, "size").String())
 }
 
 func buildImagesResponsesRequest(prompt string, images []string, toolJSON []byte) []byte {
@@ -1422,9 +1487,16 @@ func (h *Handler) nextImageAccount(c *gin.Context, apiKeyID int64, exclude map[i
 	return h.nextAccountForSessionWithFilter("", apiKeyID, exclude, h.applyScopeBudgetFilter(c, fallbackFilter))
 }
 
-func (h *Handler) forwardImagesRequest(c *gin.Context, inboundEndpoint, requestModel, logModel, logEffectiveModel string, responsesBody []byte, responseFormat, streamPrefix string, stream bool) {
+func (h *Handler) forwardImagesRequest(c *gin.Context, inboundEndpoint, requestModel, logModel, logEffectiveModel string, responsesBody []byte, responseFormat, streamPrefix string, stream bool, explicitSize string) {
 	if strings.TrimSpace(logModel) == "" {
 		logModel = requestModel
+	}
+	var upscalePlan imageUpscalePlan
+	var err error
+	responsesBody, upscalePlan, err = preparePublicImagesRequest(requestModel, logModel, responsesBody, explicitSize)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "Invalid request: " + err.Error(), "type": "invalid_request_error"}})
+		return
 	}
 	if err := validateResponsesImageGenerationSizes(responsesBody); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "Invalid request: " + err.Error(), "type": "invalid_request_error"}})
@@ -1450,8 +1522,6 @@ func (h *Handler) forwardImagesRequest(c *gin.Context, inboundEndpoint, requestM
 	if persister != nil {
 		urlFor = persister.buildURL
 	}
-	upscalePlan := imageUpscalePlanForRequest(requestModel, responsesBody)
-
 	for attempt := 0; attempt < maxImageAttempts; attempt++ {
 		if err := c.Request.Context().Err(); err != nil {
 			return
@@ -1740,24 +1810,53 @@ type imageUpscalePlan struct {
 }
 
 func (p imageUpscalePlan) enabled() bool {
-	return p.Scale != ""
+	if p.Scale != "" {
+		return true
+	}
+	_, _, ok := imageupscale.ParseSize(p.RequestedSize)
+	return ok
 }
 
 // imageUpscalePlanForRequest 只对 -2k/-4k 别名生成计划;RequestedSize 取 tool
 // 里最终生效的 size(用户显式值优先,否则别名默认),它是权威目标尺寸。
-func imageUpscalePlanForRequest(requestModel string, responsesBody []byte) imageUpscalePlan {
+func imageUpscalePlanForRequest(requestModel, originalModel string, responsesBody []byte, explicitSize string) imageUpscalePlan {
 	var scale string
-	switch strings.ToLower(strings.TrimSpace(requestModel)) {
-	case imageModel2KAlias:
-		scale = imageproc.Upscale2K
-	case imageModel4KAlias:
-		scale = imageproc.Upscale4K
-	default:
-		return imageUpscalePlan{}
+	originalAlias := false
+	// An explicit user-facing alias wins over a configured mapping; otherwise a
+	// custom model mapped onto an alias inherits that alias's physical tier.
+	for _, model := range []string{originalModel, requestModel} {
+		switch strings.ToLower(strings.TrimSpace(model)) {
+		case imageModel2KAlias:
+			scale = imageproc.Upscale2K
+		case imageModel4KAlias:
+			scale = imageproc.Upscale4K
+		}
+		if scale != "" {
+			originalAlias = strings.EqualFold(strings.TrimSpace(model), strings.TrimSpace(originalModel))
+			break
+		}
 	}
-	requestedSize := strings.TrimSpace(gjson.GetBytes(responsesBody, "tools.0.size").String())
+	if scale == "" {
+		if !shouldValidateGPTImage2Size(requestModel) {
+			return imageUpscalePlan{}
+		}
+		if _, _, ok := imageupscale.ParseSize(explicitSize); !ok {
+			return imageUpscalePlan{}
+		}
+	}
+	requestedSize := strings.TrimSpace(explicitSize)
+	if requestedSize == "" && scale != "" {
+		if originalAlias {
+			prompt := strings.TrimSpace(gjson.GetBytes(responsesBody, "input.0.content.0.text").String())
+			_, requestedSize = normalizeImageToolModelForPrompt(originalModel, prompt)
+		} else if toolIndex := firstImageGenerationToolIndex(responsesBody); toolIndex >= 0 {
+			requestedSize = strings.TrimSpace(gjson.GetBytes(responsesBody, fmt.Sprintf("tools.%d.size", toolIndex)).String())
+		}
+	}
 	if strings.EqualFold(requestedSize, "auto") {
 		requestedSize = ""
+	} else if width, height, ok := imageupscale.ParseSize(requestedSize); ok {
+		requestedSize = fmt.Sprintf("%dx%d", width, height)
 	}
 	return imageUpscalePlan{Scale: scale, RequestedSize: requestedSize}
 }
@@ -1772,6 +1871,13 @@ func applyImageUpscalePlan(ctx context.Context, plan imageUpscalePlan, results [
 		data, ok := decodeImageBase64(results[i].Result)
 		if !ok {
 			continue
+		}
+		width, height := imageupscale.Dimensions(data)
+		if width > 0 && height > 0 {
+			results[i].ByteSize = len(data)
+			results[i].Width = width
+			results[i].Height = height
+			results[i].Size = fmt.Sprintf("%dx%d", width, height)
 		}
 		upscaleCtx, cancel := context.WithTimeout(ctx, imageUpscaleTimeout)
 		upscaled, err := imageupscale.EnsureSize(upscaleCtx, data, plan.Scale, plan.RequestedSize)
@@ -1852,6 +1958,10 @@ func collectImagesResponse(ctx context.Context, body io.Reader, responseFormat, 
 				return false
 			}
 			results = applyImageUpscalePlan(ctx, upscalePlan, results)
+			if len(results) > 0 {
+				firstMeta.Size = results[0].Size
+				firstMeta.OutputFormat = results[0].OutputFormat
+			}
 			out, readErr = buildImagesAPIResponse(ctx, results, createdAt, usageRaw, firstMeta, responseFormat, urlFor)
 			imageLogInfo = imageUsageLogInfoFromImages(results)
 			return false
@@ -1876,6 +1986,10 @@ func collectImagesResponse(ctx context.Context, body io.Reader, responseFormat, 
 				mergeImageMeta(&pendingResults[i], firstMeta)
 			}
 			pendingResults = applyImageUpscalePlan(ctx, upscalePlan, pendingResults)
+			if len(pendingResults) > 0 {
+				firstMeta.Size = pendingResults[0].Size
+				firstMeta.OutputFormat = pendingResults[0].OutputFormat
+			}
 			out, readErr = buildImagesAPIResponse(ctx, pendingResults, createdAt, nil, firstMeta, responseFormat, urlFor)
 			if readErr != nil {
 				return nil, usage, 0, imageLogInfo, readErr

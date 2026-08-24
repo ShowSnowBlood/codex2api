@@ -52,24 +52,64 @@ func imagesCompletedSSE(resultB64, size string) string {
 func TestImageUpscalePlanForRequest(t *testing.T) {
 	body := []byte(`{"tools":[{"type":"image_generation","model":"gpt-image-2","size":"2048x2048"}]}`)
 
-	plan := imageUpscalePlanForRequest("gpt-image-2-2k", body)
+	plan := imageUpscalePlanForRequest("gpt-image-2-2k", "gpt-image-2-2k", body, "")
 	if plan.Scale != "2k" || plan.RequestedSize != "2048x2048" {
 		t.Fatalf("2k plan = %#v", plan)
 	}
-	plan = imageUpscalePlanForRequest("GPT-Image-2-4K", body)
+	plan = imageUpscalePlanForRequest("GPT-Image-2-4K", "GPT-Image-2-4K", body, "")
 	if plan.Scale != "4k" {
 		t.Fatalf("4k plan = %#v", plan)
 	}
-	if plan = imageUpscalePlanForRequest("gpt-image-2", body); plan.enabled() {
+	if plan = imageUpscalePlanForRequest("gpt-image-2", "gpt-image-2", body, ""); plan.enabled() {
 		t.Fatalf("plain model should not enable upscale, got %#v", plan)
 	}
-	if plan = imageUpscalePlanForRequest("gpt-image-1.5", body); plan.enabled() {
+	if plan = imageUpscalePlanForRequest("gpt-image-1.5", "gpt-image-1.5", body, ""); plan.enabled() {
 		t.Fatalf("other model should not enable upscale, got %#v", plan)
 	}
 
 	autoBody := []byte(`{"tools":[{"type":"image_generation","model":"gpt-image-2","size":"auto"}]}`)
-	if plan = imageUpscalePlanForRequest("gpt-image-2-2k", autoBody); plan.RequestedSize != "" {
+	if plan = imageUpscalePlanForRequest("gpt-image-2-2k", "gpt-image-2-2k", autoBody, "auto"); plan.RequestedSize != "" {
 		t.Fatalf("auto size should clear RequestedSize, got %#v", plan)
+	}
+	plan = imageUpscalePlanForRequest("gpt-image-2", "gpt-image-2", body, "1920x1080")
+	if !plan.enabled() || plan.Scale != "" || plan.RequestedSize != "1920x1080" {
+		t.Fatalf("plain explicit-size plan = %#v", plan)
+	}
+	plan = imageUpscalePlanForRequest("gpt-image-2", "gpt-image-2-4k", body, "")
+	if plan.Scale != "4k" || plan.RequestedSize != "3840x2160" {
+		t.Fatalf("original alias tier was lost after model mapping: %#v", plan)
+	}
+	plan = imageUpscalePlanForRequest("gpt-image-2-2k", "gpt-image-2-4k", body, "")
+	if plan.Scale != "4k" {
+		t.Fatalf("explicit original alias must win over mapped tier: %#v", plan)
+	}
+}
+
+func TestPreparePublicImagesRequestRoundsUpstreamAndPreservesExactTarget(t *testing.T) {
+	body := []byte(`{"tools":[{"type":"image_generation","model":"gpt-image-2","size":"1920x1080"}]}`)
+	prepared, plan, err := preparePublicImagesRequest("gpt-image-2", "gpt-image-2", body, "1920x1080")
+	if err != nil {
+		t.Fatalf("preparePublicImagesRequest returned error: %v", err)
+	}
+	if got := gjson.GetBytes(prepared, "tools.0.size").String(); got != "1920x1088" {
+		t.Fatalf("upstream size = %q, want 1920x1088", got)
+	}
+	if !plan.enabled() || plan.Scale != "" || plan.RequestedSize != "1920x1080" {
+		t.Fatalf("plan = %#v", plan)
+	}
+}
+
+func TestPreparePublicImagesRequestKeepsAliasTierWithoutExplicitSize(t *testing.T) {
+	body := []byte(`{"tools":[{"type":"image_generation","model":"gpt-image-2","size":"3840x2160"}]}`)
+	prepared, plan, err := preparePublicImagesRequest("gpt-image-2-4k", "gpt-image-2-4k", body, "")
+	if err != nil {
+		t.Fatalf("preparePublicImagesRequest returned error: %v", err)
+	}
+	if got := gjson.GetBytes(prepared, "tools.0.size").String(); got != "3840x2160" {
+		t.Fatalf("upstream size = %q", got)
+	}
+	if plan.Scale != "4k" || plan.RequestedSize != "3840x2160" {
+		t.Fatalf("alias plan = %#v", plan)
 	}
 }
 
@@ -129,7 +169,7 @@ func TestCollectImagesResponseHonorsExplicitCustomSize(t *testing.T) {
 
 func TestCollectImagesResponsePadsMismatchedSourceToExactCustomSize(t *testing.T) {
 	upstream := imagesCompletedSSE(sizedPNGBase64(t, 4, 4), "12x6")
-	plan := imageUpscalePlan{Scale: "2k", RequestedSize: "12x6"}
+	plan := imageUpscalePlan{RequestedSize: "12x6"}
 
 	out, _, _, _, err := collectImagesResponse(context.Background(), strings.NewReader(upstream), "b64_json", "gpt-image-2-2k", nil, plan)
 	if err != nil {
@@ -138,6 +178,9 @@ func TestCollectImagesResponsePadsMismatchedSourceToExactCustomSize(t *testing.T
 	width, height := decodePNGSize(t, gjson.GetBytes(out, "data.0.b64_json").String())
 	if width != 12 || height != 6 {
 		t.Fatalf("physical size = %dx%d, want exact 12x6 canvas", width, height)
+	}
+	if got := gjson.GetBytes(out, "size").String(); got != "12x6" {
+		t.Fatalf("response size = %q, want exact final size", got)
 	}
 }
 
