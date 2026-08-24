@@ -62,7 +62,9 @@ pipeline {
         sh '''#!/usr/bin/env bash
           set -Eeuo pipefail
           COMMIT=$(git rev-parse HEAD)
-          test "$(git -C /opt/codex2api rev-parse HEAD)" = "$COMMIT"
+          test "$(git -c safe.directory=/opt/codex2api -C /opt/codex2api rev-parse HEAD)" = "$COMMIT"
+          grep -q "TARGET_HEAD=$COMMIT" deployment-report.txt
+          grep -q 'DEPLOY_RESULT=SUCCESS' deployment-report.txt
           curl -fsS https://codex2api.dstopology.com/health \
             | tee production-health.json
           grep -q '"status":"ok"' production-health.json
