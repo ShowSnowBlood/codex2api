@@ -20,6 +20,20 @@ Thumbs.db
 .env
 .env.local
 
+# Runtime and deployment state must never enter image build layers.
+backups/
+deployment/
+logs/
+.deployment-state
+.caddy-backup/
+.nginx-subdomain-backup/
+MODIFIED_FILE.yml
+ROLLBACK*.sh
+DIFF_FILE.diff
+VERIFICATION.txt
+*.dump
+*.bundle
+
 # Local credentials and account-test fixtures must never enter a build context.
 .private-account-fixtures/
 *.zip
