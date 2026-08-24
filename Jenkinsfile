@@ -17,8 +17,10 @@ pipeline {
       steps {
         deleteDir()
         checkout scm
-        sh '''
-          set -eu
+        sh '''#!/usr/bin/env bash
+          set -Eeuo pipefail
+          test "$(git remote get-url origin)" = \
+            "https://github.com/ShowSnowBlood/codex2api.git"
           git fetch origin main
           test "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)"
           printf 'SOURCE_COMMIT=%s\n' "$(git rev-parse HEAD)"
@@ -29,8 +31,8 @@ pipeline {
     stage('Build frontend') {
       steps {
         dir('frontend') {
-          sh '''
-            set -eu
+          sh '''#!/usr/bin/env bash
+            set -Eeuo pipefail
             npm ci --no-audit --no-fund
             npm run build
           '''
@@ -46,8 +48,8 @@ pipeline {
 
     stage('Deploy main') {
       steps {
-        sh '''
-          set -eu
+        sh '''#!/usr/bin/env bash
+          set -Eeuo pipefail
           sudo -n /usr/local/sbin/deploy-codex2api-main "$GIT_COMMIT" \
             | tee deployment-report.txt
         '''
@@ -56,8 +58,8 @@ pipeline {
 
     stage('Verify production') {
       steps {
-        sh '''
-          set -eu
+        sh '''#!/usr/bin/env bash
+          set -Eeuo pipefail
           test "$(git -C /opt/codex2api rev-parse HEAD)" = "$GIT_COMMIT"
           curl -fsS https://codex2api.dstopology.com/health \
             | tee production-health.json
