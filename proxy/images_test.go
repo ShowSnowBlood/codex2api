@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -22,6 +23,79 @@ import (
 )
 
 const tinyPNGBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII="
+
+func TestPublicImagesEndpointsAdaptNonMultipleSizeAndReturnExactCanvas(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	previousResin := resinCfg.Load()
+	t.Cleanup(func() { resinCfg.Store(previousResin) })
+
+	upstreamResponse := imagesCompletedSSE(sizedPNGBase64(t, 16, 16), "1920x1088")
+	seenBodies := make(chan []byte, 2)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		seenBodies <- body
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, upstreamResponse)
+	}))
+	t.Cleanup(upstream.Close)
+	SetResinConfig(&ResinConfig{BaseURL: upstream.URL, PlatformName: "image-exact-size-test"})
+
+	db, err := database.New("sqlite", filepath.Join(t.TempDir(), "image-exact-size.db"))
+	if err != nil {
+		t.Fatalf("database.New: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	settings := &database.SystemSettings{MaxConcurrency: 2, TestConcurrency: 1, TestModel: "gpt-5.4", MaxRetries: 0}
+	store := auth.NewStore(nil, nil, settings)
+	t.Cleanup(store.Stop)
+	store.AddAccount(&auth.Account{DBID: 1, AccessToken: "at-image-exact", PlanType: "plus", AccountID: "acct-image-exact"})
+	handler := NewHandler(store, db, &config.Config{AllowAnonymousV1: true}, nil)
+
+	tests := []struct {
+		name        string
+		endpoint    string
+		requestBody string
+		handle      func(*gin.Context)
+	}{
+		{
+			name:        "generations",
+			endpoint:    "/v1/images/generations",
+			requestBody: `{"model":"gpt-image-2","prompt":"draw a landscape","size":"1920x1080","response_format":"b64_json"}`,
+			handle:      handler.ImagesGenerations,
+		},
+		{
+			name:     "edits JSON",
+			endpoint: "/v1/images/edits",
+			requestBody: `{"model":"gpt-image-2","prompt":"edit the landscape","size":"1920x1080","response_format":"b64_json",` +
+				`"images":[{"image_url":"data:image/png;base64,` + tinyPNGBase64 + `"}]}`,
+			handle: handler.ImagesEdits,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, test.endpoint, strings.NewReader(test.requestBody))
+			c.Request.Header.Set("Content-Type", "application/json")
+
+			test.handle(c)
+			if recorder.Code != http.StatusOK {
+				t.Fatalf("status = %d body=%s", recorder.Code, recorder.Body.String())
+			}
+			upstreamBody := <-seenBodies
+			if got := gjson.GetBytes(upstreamBody, "tools.0.size").String(); got != "1920x1088" {
+				t.Fatalf("upstream tool.size = %q, want 1920x1088; body=%s", got, upstreamBody)
+			}
+			if got := gjson.GetBytes(recorder.Body.Bytes(), "size").String(); got != "1920x1080" {
+				t.Fatalf("response size = %q, want 1920x1080", got)
+			}
+			width, height := decodePNGSize(t, gjson.GetBytes(recorder.Body.Bytes(), "data.0.b64_json").String())
+			if width != 1920 || height != 1080 {
+				t.Fatalf("physical size = %dx%d, want 1920x1080", width, height)
+			}
+		})
+	}
+}
 
 func TestBuildImagesAPIResponseCloudURL(t *testing.T) {
 	// 用本地 httptest 充当 S3 端点：PUT 返回 200 让上传成功；
@@ -674,7 +748,7 @@ func TestForwardImagesResponseFailedCyberPolicyEntersUnifiedAuditAndCandidateQue
 	}
 	handler.capturePromptRuleLearningEvidence(c, "/v1/images/generations", "gpt-image-2", evaluation)
 	responsesBody := []byte(`{"model":"gpt-5.4","input":"draw a harmless landscape","tools":[{"type":"image_generation","model":"gpt-image-2","size":"1024x1024"}],"stream":true}`)
-	handler.forwardImagesRequest(c, "/v1/images/generations", "gpt-image-2", "gpt-image-2", "gpt-image-2", responsesBody, "b64_json", "image_generation", false)
+	handler.forwardImagesRequest(c, "/v1/images/generations", "gpt-image-2", "gpt-image-2", "gpt-image-2", responsesBody, "b64_json", "image_generation", false, "")
 	waitPromptFilterAuditIdle(t, db)
 	incidents, incidentTotal, err := db.ListPromptPolicyIncidentsPage(context.Background(), database.PromptPolicyIncidentQuery{Page: 1, PageSize: 20})
 	if err != nil || incidentTotal != 1 || len(incidents) != 1 || incidents[0].Endpoint != "/v1/images/generations" || incidents[0].Transport != "http" {
