@@ -157,6 +157,101 @@ func TestOpenAIResponsesExecutorsStripLiteForKnownNonLiteModel(t *testing.T) {
 	}
 }
 
+// 回归上游错误「X-OpenAI-Internal-Codex-Responses-Lite requires
+// parallel_tool_calls to be false」：Lite 约束必须覆盖 relay、relay compact
+// 和官方 compact 三条 HTTP 出站路径，而不能只覆盖 ExecuteRequest。
+func TestResponsesLiteHTTPExecutorsNormalizeRequiredFields(t *testing.T) {
+	resetLearnedResponsesLiteSupport(t)
+
+	type result struct {
+		path   string
+		body   []byte
+		lite   string
+		status int
+	}
+	results := make(chan result, 3)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		_ = r.Body.Close()
+		lite := r.Header.Get(codexResponsesLiteHeader)
+		status := http.StatusOK
+		parallel := gjson.GetBytes(body, "parallel_tool_calls")
+		contextValue := gjson.GetBytes(body, "reasoning.context").String()
+		if lite == "true" && (!parallel.Exists() || parallel.Bool() || contextValue != "all_turns") {
+			status = http.StatusBadRequest
+		}
+		results <- result{path: r.URL.Path, body: append([]byte(nil), body...), lite: lite, status: status}
+		if status != http.StatusOK {
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(`{"error":{"message":"parallel_tool_calls must be false for Responses Lite"}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"resp_test"}`))
+	}))
+	t.Cleanup(server.Close)
+
+	previousResin := resinCfg.Load()
+	t.Cleanup(func() {
+		resinCfg.Store(previousResin)
+		clientPool.Delete("resin|990001")
+	})
+	SetResinConfig(&ResinConfig{BaseURL: server.URL, PlatformName: "lite-regression"})
+	clientPool.Delete("resin|990001")
+
+	relayAccount := &auth.Account{
+		DBID:         990002,
+		UpstreamType: auth.UpstreamOpenAIResponses,
+		BaseURL:      server.URL,
+		APIKey:       "relay-token",
+	}
+	nativeAccount := &auth.Account{DBID: 990001, AccessToken: "access-token", AccountID: "acct-990001"}
+	headers := make(http.Header)
+	headers.Set(codexResponsesLiteHeader, "true")
+	liteBody := []byte(`{"model":"gpt-5.6-sol","parallel_tool_calls":true,"reasoning":{"context":"auto"}}`)
+	cloneBody := func() []byte { return append([]byte(nil), liteBody...) }
+	call := func(name string, fn func() (*http.Response, error)) {
+		t.Helper()
+		resp, err := fn()
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if resp == nil {
+			t.Fatalf("%s: nil response", name)
+		}
+		if resp.StatusCode != http.StatusOK {
+			body, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			t.Fatalf("%s: status = %d, body = %s", name, resp.StatusCode, body)
+		}
+		_ = resp.Body.Close()
+	}
+
+	call("relay responses", func() (*http.Response, error) {
+		return ExecuteOpenAIResponsesRequest(context.Background(), relayAccount, cloneBody(), "", headers.Clone())
+	})
+	call("relay compact", func() (*http.Response, error) {
+		return ExecuteOpenAIResponsesCompactRequest(context.Background(), relayAccount, cloneBody(), "", headers.Clone())
+	})
+	call("native compact", func() (*http.Response, error) {
+		return ExecuteCompactRequest(context.Background(), nativeAccount, cloneBody(), "", "", "api-key", nil, headers.Clone())
+	})
+
+	for range 3 {
+		got := <-results
+		if got.status != http.StatusOK || got.lite != "true" {
+			t.Fatalf("Lite request to %s was not accepted: status=%d lite=%q body=%s", got.path, got.status, got.lite, got.body)
+		}
+		if parallel := gjson.GetBytes(got.body, "parallel_tool_calls"); !parallel.Exists() || parallel.Bool() {
+			t.Fatalf("Lite request to %s forwarded parallel_tool_calls=%s, want false", got.path, parallel.Raw)
+		}
+		contextGot := gjson.GetBytes(got.body, "reasoning.context").String()
+		if contextGot != "all_turns" {
+			t.Fatalf("Lite request to %s forwarded reasoning.context=%q, want all_turns", got.path, contextGot)
+		}
+	}
+}
+
 // stubWebsocketExecute 桩掉 WS 执行器并捕获帧体/握手头，t.Cleanup 自动还原。
 func stubWebsocketExecute(t *testing.T, capturedBody *[]byte, capturedHeaders *http.Header) {
 	t.Helper()
