@@ -86,6 +86,12 @@ func TestPublicImagesEndpointsAdaptNonMultipleSizeAndReturnExactCanvas(t *testin
 			if got := gjson.GetBytes(upstreamBody, "tools.0.size").String(); got != "1920x1088" {
 				t.Fatalf("upstream tool.size = %q, want 1920x1088; body=%s", got, upstreamBody)
 			}
+			upstreamPrompt := gjson.GetBytes(upstreamBody, "input.0.content.0.text").String()
+			for _, required := range []string{"horizontal composition", "requested 1920x1080 canvas", "Fill the entire frame edge-to-edge", "vertical poster"} {
+				if !strings.Contains(upstreamPrompt, required) {
+					t.Fatalf("upstream prompt %q missing %q", upstreamPrompt, required)
+				}
+			}
 			if got := gjson.GetBytes(recorder.Body.Bytes(), "size").String(); got != "1920x1080" {
 				t.Fatalf("response size = %q, want 1920x1080", got)
 			}
@@ -511,6 +517,32 @@ func TestAppendImageStyleToPrompt(t *testing.T) {
 	}
 	if got := AppendImageStyleToPrompt("draw a cat", " "); got != "draw a cat" {
 		t.Fatalf("unstyled prompt = %q, want draw a cat", got)
+	}
+}
+
+func TestAppendNativeImageCanvasInstruction(t *testing.T) {
+	wide := appendNativeImageCanvasInstruction("draw a character", "3120x1328")
+	for _, required := range []string{
+		"draw a character",
+		"ultra-wide horizontal composition",
+		"requested 3120x1328 canvas",
+		"Fill the entire frame edge-to-edge",
+		"vertical poster",
+	} {
+		if !strings.Contains(wide, required) {
+			t.Fatalf("wide prompt %q missing %q", wide, required)
+		}
+	}
+
+	portrait := appendNativeImageCanvasInstruction("draw a character", "880x1168")
+	if !strings.Contains(portrait, "vertical composition") || !strings.Contains(portrait, "horizontal banner") {
+		t.Fatalf("portrait prompt = %q", portrait)
+	}
+
+	for _, size := range []string{"", "auto", "invalid"} {
+		if got := appendNativeImageCanvasInstruction("draw a character", size); got != "draw a character" {
+			t.Fatalf("size %q changed prompt to %q", size, got)
+		}
 	}
 }
 

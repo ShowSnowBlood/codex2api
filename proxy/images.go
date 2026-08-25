@@ -316,6 +316,45 @@ func AppendImageStyleToPrompt(prompt string, style string) string {
 	return prompt + "\n\nStyle guidance: " + style
 }
 
+// appendNativeImageCanvasInstruction turns an explicit physical size into a
+// composition requirement for ChatGPT's hosted image tool. The tool can honor
+// the output canvas while revising a short character prompt into a vertical
+// poster, leaving large empty side bands on wide requests. Keep this native
+// OAuth-specific: Grok and relay image providers own their own prompt contract.
+func appendNativeImageCanvasInstruction(prompt, size string) string {
+	prompt = strings.TrimSpace(prompt)
+	width, height, exact, err := validateGPTImage2SizeRules(size, false)
+	if err != nil || !exact {
+		return prompt
+	}
+
+	orientation := "square"
+	forbiddenLayout := "non-square"
+	switch {
+	case width >= height*2:
+		orientation = "ultra-wide horizontal"
+		forbiddenLayout = "vertical poster"
+	case width > height:
+		orientation = "horizontal"
+		forbiddenLayout = "vertical poster"
+	case height >= width*2:
+		orientation = "tall vertical"
+		forbiddenLayout = "horizontal banner"
+	case height > width:
+		orientation = "vertical"
+		forbiddenLayout = "horizontal banner"
+	}
+
+	return fmt.Sprintf(
+		"%s\n\nCanvas requirement: Use a %s composition for the requested %dx%d canvas. Fill the entire frame edge-to-edge with meaningful image content. Do not add black bars, transparent borders, empty margins, or fall back to a %s layout.",
+		prompt,
+		orientation,
+		width,
+		height,
+		forbiddenLayout,
+	)
+}
+
 func imageUsageLogInfoFromResponseJSON(responseJSON []byte) imageUsageLogInfo {
 	var info imageUsageLogInfo
 	output := gjson.GetBytes(responseJSON, "output")
@@ -1140,6 +1179,8 @@ func (h *Handler) ImagesGenerations(c *gin.Context) {
 		h.forwardGrokImagesRequest(c, "/v1/images/generations", imageModel, requestModel, logEffectiveModel, promptForRequest, responseFormat, grokImagesParamsFromJSON(rawBody), nil, stream)
 		return
 	}
+	explicitSize := strings.TrimSpace(gjson.GetBytes(rawBody, "size").String())
+	promptForRequest = appendNativeImageCanvasInstruction(promptForRequest, explicitSize)
 	tool := []byte(`{"type":"image_generation","action":"generate","model":""}`)
 	toolModel, defaultSize := normalizeImageToolModelForPrompt(imageModel, promptForRequest)
 	tool, _ = sjson.SetBytes(tool, "model", toolModel)
@@ -1156,7 +1197,7 @@ func (h *Handler) ImagesGenerations(c *gin.Context) {
 	tool = setDefaultImageToolSize(tool, defaultSize)
 
 	responsesBody := buildImagesResponsesRequest(promptForRequest, nil, tool)
-	h.forwardImagesRequest(c, "/v1/images/generations", imageModel, requestModel, logEffectiveModel, responsesBody, responseFormat, "image_generation", stream, gjson.GetBytes(rawBody, "size").String())
+	h.forwardImagesRequest(c, "/v1/images/generations", imageModel, requestModel, logEffectiveModel, responsesBody, responseFormat, "image_generation", stream, explicitSize)
 }
 
 func (h *Handler) ImagesEdits(c *gin.Context) {
@@ -1273,9 +1314,11 @@ func (h *Handler) imagesEditsFromMultipart(c *gin.Context) {
 		h.forwardGrokImagesRequest(c, "/v1/images/edits", imageModel, requestModel, logEffectiveModel, promptForRequest, responseFormat, grokImagesParamsFromForm(c), images, stream)
 		return
 	}
+	explicitSize := strings.TrimSpace(c.PostForm("size"))
+	promptForRequest = appendNativeImageCanvasInstruction(promptForRequest, explicitSize)
 	tool := buildImagesEditToolFromForm(c, imageModel, maskDataURL)
 	responsesBody := buildImagesResponsesRequest(promptForRequest, images, tool)
-	h.forwardImagesRequest(c, "/v1/images/edits", imageModel, requestModel, logEffectiveModel, responsesBody, responseFormat, "image_edit", stream, c.PostForm("size"))
+	h.forwardImagesRequest(c, "/v1/images/edits", imageModel, requestModel, logEffectiveModel, responsesBody, responseFormat, "image_edit", stream, explicitSize)
 }
 
 // captureSignedMultipartIngress preserves the exact wire body for NewAPI HMAC
@@ -1412,6 +1455,8 @@ func (h *Handler) imagesEditsFromJSON(c *gin.Context) {
 		h.forwardGrokImagesRequest(c, "/v1/images/edits", imageModel, requestModel, logEffectiveModel, promptForRequest, responseFormat, grokImagesParamsFromJSON(rawBody), images, stream)
 		return
 	}
+	explicitSize := strings.TrimSpace(gjson.GetBytes(rawBody, "size").String())
+	promptForRequest = appendNativeImageCanvasInstruction(promptForRequest, explicitSize)
 	tool := []byte(`{"type":"image_generation","action":"edit","model":""}`)
 	toolModel, defaultSize := normalizeImageToolModelForPrompt(imageModel, promptForRequest)
 	tool, _ = sjson.SetBytes(tool, "model", toolModel)
@@ -1431,7 +1476,7 @@ func (h *Handler) imagesEditsFromJSON(c *gin.Context) {
 	tool = setDefaultImageToolSize(tool, defaultSize)
 
 	responsesBody := buildImagesResponsesRequest(promptForRequest, images, tool)
-	h.forwardImagesRequest(c, "/v1/images/edits", imageModel, requestModel, logEffectiveModel, responsesBody, responseFormat, "image_edit", stream, gjson.GetBytes(rawBody, "size").String())
+	h.forwardImagesRequest(c, "/v1/images/edits", imageModel, requestModel, logEffectiveModel, responsesBody, responseFormat, "image_edit", stream, explicitSize)
 }
 
 func buildImagesResponsesRequest(prompt string, images []string, toolJSON []byte) []byte {
