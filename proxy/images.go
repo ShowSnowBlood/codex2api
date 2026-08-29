@@ -1584,7 +1584,6 @@ func (h *Handler) forwardImagesRequest(c *gin.Context, inboundEndpoint, requestM
 	if persister != nil {
 		urlFor = persister.buildURL
 	}
-	upscalePlan := imageUpscalePlanForRequest(requestModel, responsesBody)
 
 	for attempt := 0; ; attempt++ {
 		if attempt >= maxImageAttempts && !continuousRetryActive {

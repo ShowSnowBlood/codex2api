@@ -12,6 +12,7 @@ import {
 } from "./accountStateOverlay.ts";
 
 function sourceSlice(source, startMarker, endMarker) {
+  source = source.replace(/\r\n/g, "\n");
   const start = source.indexOf(startMarker);
   assert.notEqual(start, -1, `missing source marker: ${startMarker}`);
   const end = source.indexOf(endMarker, start + startMarker.length);
