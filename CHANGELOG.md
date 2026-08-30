@@ -9,6 +9,7 @@
 
 ### Fixes
 
+- **Codex `/image` keeps its client-side `image_gen` namespace instead of losing it on WebSocket routes.** Namespace declarations at the top level, in Responses Lite `additional_tools`, or in `tool_choice` now count as explicit image intent and route through HTTP; the WebSocket size-safety filter removes only the hosted `image_generation` tool, while the per-key `strip` policy still removes both forms as configured.
 - **Active sessions no longer rotate accounts mid-conversation, preserving the upstream prompt cache (#584, reported by @a1073185067).** Bounded session affinity forced a re-pick after 50 requests or 5 minutes since first bind — and the clock never reset while the conversation stayed active — so long agent tasks lost their bound account mid-task and every follow-up message after a completed task landed on a different account, re-ingesting the entire context at the uncached rate. Rotation now happens only when the bound account turns unhealthy or the session has been idle past `CODEX_SESSION_AFFINITY_IDLE_ESCAPE` (default 10 minutes), by which point the upstream prompt cache has already expired and rotation is free. Sticky and continuation hits refresh the idle clock, and capacity-spillover borrows are logged since they imply an expected cache miss for that single request.
 
 ## v2.8.4 - 2026-08-27

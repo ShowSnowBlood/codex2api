@@ -288,7 +288,10 @@ func TestResponsesBodyHasImageGenerationTool(t *testing.T) {
 		want bool
 	}{
 		{"tool", []byte(`{"tools":[{"type":"image_generation","model":"gpt-image-2"}]}`), true},
+		{"namespace_tool", []byte(`{"tools":[{"type":"namespace","name":"image_gen"}]}`), true},
+		{"lite_namespace_tool", []byte(`{"input":[{"type":"additional_tools","tools":[{"type":"namespace","name":"image_gen"}]}]}`), true},
 		{"object_choice", []byte(`{"tool_choice":{"type":"image_generation"}}`), true},
+		{"namespace_choice", []byte(`{"tool_choice":{"type":"namespace","name":"image_gen"}}`), true},
 		{"string_choice", []byte(`{"tool_choice":"image_generation"}`), true},
 		{"function_tool", []byte(`{"tools":[{"type":"function","name":"lookup"}]}`), false},
 		{"empty", []byte(`{}`), false},
@@ -402,6 +405,9 @@ func TestRawResponsesBodyShouldForceHTTPForImageGeneration(t *testing.T) {
 		{"natural_language_generation", []byte(`{"model":"gpt-5.5","input":"生成一张未来城市海报"}`), true},
 		{"image_only_model", []byte(`{"model":"gpt-image-2","prompt":"draw a cat"}`), true},
 		{"top_level_option", []byte(`{"model":"gpt-5.5","input":"hi","size":"1024x1024"}`), true},
+		{"namespace_tool", []byte(`{"model":"gpt-5.6-sol","input":"use the available tool","tools":[{"type":"namespace","name":"image_gen"}]}`), true},
+		{"lite_namespace_tool", []byte(`{"model":"gpt-5.6-sol","input":[{"type":"additional_tools","tools":[{"type":"namespace","name":"image_gen"}]},{"type":"message","role":"user","content":"use it"}]}`), true},
+		{"namespace_tool_choice", []byte(`{"model":"gpt-5.6-sol","input":"use it","tool_choice":{"type":"namespace","name":"image_gen"}}`), true},
 		{"plain_request", []byte(`{"model":"gpt-5.5","input":"hello"}`), false},
 		{"image_generation_code_request", []byte(`{"model":"gpt-5.5","input":"帮我写一个生成图片的 Python 脚本"}`), false},
 		// issue #304: 注入的 image_generation 工具但无 tool_choice / 无自然语言意图，
@@ -457,6 +463,34 @@ func TestStripResponsesImageGenerationToolKeepsOtherTools(t *testing.T) {
 	}
 	if gjson.GetBytes(stripped, "tool_choice").Exists() {
 		t.Fatalf("image tool_choice should be removed: %s", stripped)
+	}
+}
+
+func TestStripResponsesImageGenerationToolPreservesImageGenNamespace(t *testing.T) {
+	body := []byte(`{
+		"tools":[
+			{"type":"image_generation","model":"gpt-image-2"},
+			{"type":"namespace","name":"image_gen","tools":[{"type":"function","name":"generate"}]},
+			{"type":"function","name":"lookup"}
+		],
+		"tool_choice":{"type":"namespace","name":"image_gen"},
+		"input":[{"type":"additional_tools","tools":[
+			{"type":"image_generation","model":"gpt-image-2"},
+			{"type":"namespace","name":"image_gen"}
+		]}]
+	}`)
+
+	stripped := stripResponsesImageGenerationTool(body)
+	tools := gjson.GetBytes(stripped, "tools").Array()
+	if len(tools) != 2 || tools[0].Get("name").String() != "image_gen" || tools[1].Get("name").String() != "lookup" {
+		t.Fatalf("WS stripper should remove only hosted image_generation and preserve image_gen namespace: %s", stripped)
+	}
+	if got := gjson.GetBytes(stripped, "tool_choice.name").String(); got != "image_gen" {
+		t.Fatalf("namespace tool_choice = %q, want image_gen; body=%s", got, stripped)
+	}
+	nested := gjson.GetBytes(stripped, "input.0.tools").Array()
+	if len(nested) != 1 || nested[0].Get("name").String() != "image_gen" {
+		t.Fatalf("Responses Lite namespace should survive WS stripping: %s", stripped)
 	}
 }
 

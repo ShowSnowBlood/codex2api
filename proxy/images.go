@@ -634,34 +634,79 @@ func validateResponsesImageGenerationSizes(body []byte) error {
 	return nil
 }
 
-func responsesBodyHasImageGenerationTool(body []byte) bool {
-	tools := gjson.GetBytes(body, "tools")
-	if tools.Exists() && tools.IsArray() {
-		for _, tool := range tools.Array() {
-			if strings.TrimSpace(tool.Get("type").String()) == "image_generation" {
-				return true
-			}
-		}
-	}
-	choice := gjson.GetBytes(body, "tool_choice")
+func isImageGenerationToolDeclaration(tool gjson.Result) bool {
+	toolType := strings.TrimSpace(tool.Get("type").String())
+	return strings.EqualFold(toolType, "image_generation") ||
+		(strings.EqualFold(toolType, "namespace") && strings.EqualFold(strings.TrimSpace(tool.Get("name").String()), "image_gen"))
+}
+
+func isImageGenerationToolChoice(choice gjson.Result) bool {
 	if !choice.Exists() {
 		return false
 	}
 	if choice.Type == gjson.String {
-		return strings.EqualFold(strings.TrimSpace(choice.String()), "image_generation")
+		target := strings.TrimSpace(choice.String())
+		return strings.EqualFold(target, "image_generation") || strings.EqualFold(target, "image_gen")
 	}
-	return strings.EqualFold(strings.TrimSpace(choice.Get("type").String()), "image_generation")
+	targetType := strings.TrimSpace(choice.Get("type").String())
+	if strings.EqualFold(targetType, "image_generation") {
+		return true
+	}
+	return strings.EqualFold(targetType, "namespace") &&
+		strings.EqualFold(strings.TrimSpace(choice.Get("name").String()), "image_gen")
+}
+
+func responsesBodyHasImageGenerationNamespace(body []byte) bool {
+	containsNamespace := func(tools gjson.Result) bool {
+		if !tools.Exists() || !tools.IsArray() {
+			return false
+		}
+		for _, tool := range tools.Array() {
+			if strings.EqualFold(strings.TrimSpace(tool.Get("type").String()), "namespace") &&
+				strings.EqualFold(strings.TrimSpace(tool.Get("name").String()), "image_gen") {
+				return true
+			}
+		}
+		return false
+	}
+	if containsNamespace(gjson.GetBytes(body, "tools")) {
+		return true
+	}
+	for _, item := range gjson.GetBytes(body, "input").Array() {
+		if strings.EqualFold(strings.TrimSpace(item.Get("type").String()), "additional_tools") && containsNamespace(item.Get("tools")) {
+			return true
+		}
+	}
+	choice := gjson.GetBytes(body, "tool_choice")
+	return choice.Exists() && strings.EqualFold(strings.TrimSpace(choice.Get("type").String()), "namespace") &&
+		strings.EqualFold(strings.TrimSpace(choice.Get("name").String()), "image_gen")
+}
+
+func responsesBodyHasImageGenerationTool(body []byte) bool {
+	if tools := gjson.GetBytes(body, "tools"); tools.Exists() && tools.IsArray() {
+		for _, tool := range tools.Array() {
+			if isImageGenerationToolDeclaration(tool) {
+				return true
+			}
+		}
+	}
+	for _, item := range gjson.GetBytes(body, "input").Array() {
+		if strings.EqualFold(strings.TrimSpace(item.Get("type").String()), "additional_tools") {
+			for _, tool := range item.Get("tools").Array() {
+				if isImageGenerationToolDeclaration(tool) {
+					return true
+				}
+			}
+		}
+	}
+	return isImageGenerationToolChoice(gjson.GetBytes(body, "tool_choice"))
 }
 
 func responsesBodyRequestsImageGeneration(body []byte) bool {
 	if isImageOnlyModel(gjson.GetBytes(body, "model").String()) {
 		return true
 	}
-	choice := gjson.GetBytes(body, "tool_choice")
-	if choice.Type == gjson.String && strings.EqualFold(strings.TrimSpace(choice.String()), "image_generation") {
-		return true
-	}
-	if choice.Exists() && strings.EqualFold(strings.TrimSpace(choice.Get("type").String()), "image_generation") {
+	if isImageGenerationToolChoice(gjson.GetBytes(body, "tool_choice")) {
 		return true
 	}
 	for _, key := range responsesImageGenerationOptionFields {
@@ -687,7 +732,9 @@ func responsesBodyRequestsImageGeneration(body []byte) bool {
 // chat 路径传入翻译后的 Codex body（TranslateRequest 不会自动注入图片工具）。两者都
 // 不应含自动注入的 tool_choice=image_generation，否则普通请求会被误判。
 func rawResponsesBodyShouldForceHTTPForImageGeneration(body []byte) bool {
-	return responsesBodyRequestsImageGeneration(body) || responsesBodyHasNaturalImageGenerationIntent(body)
+	return responsesBodyRequestsImageGeneration(body) ||
+		responsesBodyHasImageGenerationNamespace(body) ||
+		responsesBodyHasNaturalImageGenerationIntent(body)
 }
 
 func responsesBodyHasNaturalImageGenerationIntent(body []byte) bool {
@@ -902,10 +949,75 @@ var imageIntentPositivePhrases = []string{
 // 判定为强制 HTTP，不会走到这里）。移除后可防止模型自主调用图片工具产生大体积数据导致
 // WS 流卡死（issue #220）。
 //
-// 它是 stripResponsesImageGenerationCapabilities 的别名（后者是能力剥离的完整实现，
-// 额外覆盖 namespace image_gen 与 Responses Lite 内嵌声明）；WS 路径沿用此名保持语义。
+// 这里故意不复用 API Key 的完整能力剥离：WS 防护只删除 hosted
+// image_generation，客户端显式提供的 image_gen namespace 必须原样保留。
 func stripResponsesImageGenerationTool(body []byte) []byte {
-	return stripResponsesImageGenerationCapabilities(body)
+	// The WS safety path removes only the hosted image_generation tool. An
+	// explicit image_gen namespace is a client-selected capability and forces
+	// HTTP before this function is reached, so preserve it if called directly.
+	stripHosted := func(tools []gjson.Result) ([]interface{}, bool) {
+		kept := make([]interface{}, 0, len(tools))
+		removed := false
+		for _, tool := range tools {
+			if strings.EqualFold(strings.TrimSpace(tool.Get("type").String()), "image_generation") {
+				removed = true
+				continue
+			}
+			kept = append(kept, tool.Value())
+		}
+		return kept, removed
+	}
+	if tools := gjson.GetBytes(body, "tools"); tools.Exists() && tools.IsArray() {
+		if kept, removed := stripHosted(tools.Array()); removed {
+			if len(kept) == 0 {
+				body, _ = sjson.DeleteBytes(body, "tools")
+			} else {
+				body, _ = sjson.SetBytes(body, "tools", kept)
+			}
+		}
+	}
+	if input := gjson.GetBytes(body, "input"); input.Exists() && input.IsArray() {
+		items := input.Array()
+		keptItems := make([]interface{}, 0, len(items))
+		mutated := false
+		for _, item := range items {
+			if !strings.EqualFold(strings.TrimSpace(item.Get("type").String()), "additional_tools") {
+				keptItems = append(keptItems, item.Value())
+				continue
+			}
+			keptTools, removed := stripHosted(item.Get("tools").Array())
+			if !removed {
+				keptItems = append(keptItems, item.Value())
+				continue
+			}
+			mutated = true
+			if len(keptTools) == 0 {
+				continue
+			}
+			rebuilt, _ := sjson.SetBytes([]byte(item.Raw), "tools", keptTools)
+			var rebuiltVal interface{}
+			if err := json.Unmarshal(rebuilt, &rebuiltVal); err == nil {
+				keptItems = append(keptItems, rebuiltVal)
+			}
+		}
+		if mutated {
+			body, _ = sjson.SetBytes(body, "input", keptItems)
+		}
+	}
+	choice := gjson.GetBytes(body, "tool_choice")
+	if choice.Exists() && ((choice.Type == gjson.String && strings.EqualFold(strings.TrimSpace(choice.String()), "image_generation")) ||
+		(choice.Type != gjson.String && strings.EqualFold(strings.TrimSpace(choice.Get("type").String()), "image_generation"))) {
+		body, _ = sjson.DeleteBytes(body, "tool_choice")
+	}
+	if instructions := gjson.GetBytes(body, "instructions").String(); strings.Contains(instructions, codexImageGenerationBridgeMarker) {
+		cleaned := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(instructions, "\n\n"+codexImageGenerationBridgeText, ""), codexImageGenerationBridgeText, ""))
+		if cleaned == "" {
+			body, _ = sjson.DeleteBytes(body, "instructions")
+		} else {
+			body, _ = sjson.SetBytes(body, "instructions", cleaned)
+		}
+	}
+	return body
 }
 
 // stripImageGenerationToolsFromArray 从工具数组里剔除图片能力声明：扁平的
