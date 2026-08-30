@@ -545,10 +545,21 @@ func ExecuteRequest(ctx context.Context, account *auth.Account, requestBody []by
 	// lite 信号收敛：签名在 payload 规则改写后采集（规则可注入/删除 WS 标记，改写
 	// 前采集会让注入失效、删除被回填），模型也已被入口映射/规则定稿——已知不支持
 	// lite 的模型带信号上游必 400，发出前剥离。
+	forceStandardHostedImageHTTP := responsesBodyShouldUseStandardHTTPForHostedImageGeneration(requestBody)
 	responsesLite := gateResponsesLiteForModel(codexResponsesLiteRequested(requestBody, headers), requestBody)
+	if forceStandardHostedImageHTTP {
+		// Responses Lite 的 HTTP 入口拒绝 hosted image_generation。真实生图轮次必须
+		// 关闭 Lite，并保留网关注入的图片工具与桥接 instructions 走普通 Responses。
+		responsesLite = false
+	}
 	wantWebsocket := CurrentRuntimeSettings().CodexForceWebsocket
 	if len(useWebsocket) > 0 {
 		wantWebsocket = useWebsocket[0]
+	}
+	if forceStandardHostedImageHTTP {
+		// 大体积图片结果在上游 WS 上会卡死（issue #220），执行器层兜底强制 HTTP，
+		// 防止新调用方绕过 handler 的同类路由判断。
+		wantWebsocket = false
 	}
 	// Agent Identity 账号强制走 HTTP：其鉴权是每请求动态签名的 AgentAssertion 头，
 	// 长连接 WS 的一次握手鉴权模型不适配，v1 统一走 HTTP。
@@ -733,6 +744,11 @@ func ExecuteOpenAIResponsesRequest(ctx context.Context, account *auth.Account, r
 	resetUpstreamUserAgentAudit(ctx)
 	resetWsAcquireAudit(ctx)
 	responsesLite := gateResponsesLiteForModel(codexResponsesLiteRequested(requestBody, headers), requestBody)
+	if responsesBodyShouldUseStandardHTTPForHostedImageGeneration(requestBody) {
+		// 与官方 Codex OAuth 执行器保持一致：hosted 生图轮次使用普通 Responses
+		// HTTP，不能让 Lite HTTP 归一化删除 image_generation。
+		responsesLite = false
+	}
 	requestBody, headers = prepareCodexResponsesLiteTransport(requestBody, headers, false, responsesLite)
 	if responsesLite {
 		requestBody = normalizeCodexResponsesLiteBody(requestBody, true)

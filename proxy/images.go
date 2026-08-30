@@ -702,6 +702,23 @@ func responsesBodyHasImageGenerationTool(body []byte) bool {
 	return isImageGenerationToolChoice(gjson.GetBytes(body, "tool_choice"))
 }
 
+// responsesBodyHasHostedImageGenerationTool 只识别顶层、由 Responses 上游执行的
+// image_generation 工具，不把客户端执行的 image_gen namespace 或 Lite 的
+// additional_tools 能力载体算进去。切换到普通 Responses HTTP 的前提是请求中已经有
+// 可直接调用的顶层 hosted 工具；Lite 载体不能在这里被误当成标准 Responses 工具。
+func responsesBodyHasHostedImageGenerationTool(body []byte) bool {
+	tools := gjson.GetBytes(body, "tools")
+	if !tools.Exists() || !tools.IsArray() {
+		return false
+	}
+	for _, tool := range tools.Array() {
+		if strings.EqualFold(strings.TrimSpace(tool.Get("type").String()), "image_generation") {
+			return true
+		}
+	}
+	return false
+}
+
 func responsesBodyRequestsImageGeneration(body []byte) bool {
 	if isImageOnlyModel(gjson.GetBytes(body, "model").String()) {
 		return true
@@ -735,6 +752,19 @@ func rawResponsesBodyShouldForceHTTPForImageGeneration(body []byte) bool {
 	return responsesBodyRequestsImageGeneration(body) ||
 		responsesBodyHasImageGenerationNamespace(body) ||
 		responsesBodyHasNaturalImageGenerationIntent(body)
+}
+
+// responsesBodyShouldUseStandardHTTPForHostedImageGeneration 判断本轮是否必须绕开
+// Responses Lite，改用普通 Responses HTTP 执行 hosted image_generation。
+//
+// Lite HTTP 上游拒绝 hosted 工具，现有 normalizeCodexResponsesLiteBody 因此会剥除
+// image_generation；但真实生图轮次如果也执行该剥除，模型最终看不到任何生图工具。
+// 客户端显式提供 image_gen namespace 时仍保留其原生 Lite 工具链，不走该桥接分支。
+func responsesBodyShouldUseStandardHTTPForHostedImageGeneration(body []byte) bool {
+	if !responsesBodyHasHostedImageGenerationTool(body) || responsesBodyHasImageGenerationNamespace(body) {
+		return false
+	}
+	return responsesBodyRequestsImageGeneration(body) || responsesBodyHasNaturalImageGenerationIntent(body)
 }
 
 func responsesBodyHasNaturalImageGenerationIntent(body []byte) bool {

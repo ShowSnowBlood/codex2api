@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -249,6 +250,140 @@ func TestResponsesLiteHTTPExecutorsNormalizeRequiredFields(t *testing.T) {
 		if contextGot != "all_turns" {
 			t.Fatalf("Lite request to %s forwarded reasoning.context=%q, want all_turns", got.path, contextGot)
 		}
+	}
+}
+
+// 回归「Codex 会话未挂载 image_gen 时，网关注入的 hosted image_generation 在
+// Responses Lite + HTTP 出站归一化中被删除」：真实生图轮次必须降级为标准
+// Responses HTTP，请求头不再携带 Lite 信号，同时保留图片工具与桥接 instructions。
+func TestExecuteOpenAIResponsesRequestUsesStandardHTTPForHostedImageGeneration(t *testing.T) {
+	resetLearnedResponsesLiteSupport(t)
+
+	type capturedRequest struct {
+		body []byte
+		lite string
+	}
+	captured := make(chan capturedRequest, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body := readUpstreamRequestBody(r)
+		_ = r.Body.Close()
+		captured <- capturedRequest{
+			body: append([]byte(nil), body...),
+			lite: r.Header.Get(codexResponsesLiteHeader),
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"resp_image"}`))
+	}))
+	t.Cleanup(server.Close)
+
+	account := &auth.Account{
+		DBID:         990003,
+		UpstreamType: auth.UpstreamOpenAIResponses,
+		BaseURL:      server.URL,
+		APIKey:       "relay-token",
+	}
+	headers := make(http.Header)
+	headers.Set(codexResponsesLiteHeader, "true")
+	body, err := json.Marshal(map[string]any{
+		"model":        "gpt-5.6-sol",
+		"input":        "生成一张老鹰图片",
+		"tools":        []any{map[string]any{"type": "image_generation", "model": "gpt-image-2"}},
+		"instructions": codexImageGenerationBridgeText,
+	})
+	if err != nil {
+		t.Fatalf("marshal request body: %v", err)
+	}
+
+	resp, err := ExecuteOpenAIResponsesRequest(context.Background(), account, body, "", headers)
+	if err != nil {
+		t.Fatalf("ExecuteOpenAIResponsesRequest() error = %v", err)
+	}
+	_ = resp.Body.Close()
+
+	got := <-captured
+	if got.lite != "" {
+		t.Fatalf("hosted image request forwarded %s = %q, want standard Responses HTTP", codexResponsesLiteHeader, got.lite)
+	}
+	if !gjson.GetBytes(got.body, `tools.#(type=="image_generation")`).Exists() {
+		t.Fatalf("hosted image_generation tool was stripped: %s", got.body)
+	}
+	if instructions := gjson.GetBytes(got.body, "instructions").String(); !strings.Contains(instructions, codexImageGenerationBridgeMarker) {
+		t.Fatalf("image bridge instructions were stripped: %s", got.body)
+	}
+	if marker := gjson.GetBytes(got.body, codexResponsesLiteWSMetadataPath); marker.Exists() {
+		t.Fatalf("standard image request retained WS Lite metadata: %s", got.body)
+	}
+}
+
+// ExecuteRequest 是官方 Codex OAuth 账号的主路径。即使调用方误传 useWebsocket=true，
+// 真实 hosted 生图轮次也必须在执行器内兜底强制 HTTP，避免大图走 WS 卡死。
+func TestExecuteRequestForcesStandardHTTPForHostedImageGeneration(t *testing.T) {
+	resetLearnedResponsesLiteSupport(t)
+
+	previousResin := resinCfg.Load()
+	t.Cleanup(func() {
+		resinCfg.Store(previousResin)
+		clientPool.Delete("resin|990004")
+	})
+
+	type capturedRequest struct {
+		body []byte
+		lite string
+	}
+	captured := make(chan capturedRequest, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body := readUpstreamRequestBody(r)
+		_ = r.Body.Close()
+		captured <- capturedRequest{
+			body: append([]byte(nil), body...),
+			lite: r.Header.Get(codexResponsesLiteHeader),
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"resp_image"}`))
+	}))
+	t.Cleanup(server.Close)
+	SetResinConfig(&ResinConfig{BaseURL: server.URL, PlatformName: "image-lite-regression"})
+	clientPool.Delete("resin|990004")
+
+	wsCalled := false
+	previousWSExec := WebsocketExecuteFunc
+	WebsocketExecuteFunc = func(ctx context.Context, account *auth.Account, requestBody []byte, sessionID string, proxyOverride string, apiKey string, deviceCfg *DeviceProfileConfig, headers http.Header, poolRouteKey string) (*http.Response, error) {
+		wsCalled = true
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(""))}, nil
+	}
+	t.Cleanup(func() { WebsocketExecuteFunc = previousWSExec })
+
+	headers := make(http.Header)
+	headers.Set(codexResponsesLiteHeader, "true")
+	body, err := json.Marshal(map[string]any{
+		"model":        "gpt-5.6-sol",
+		"input":        "生成一张老鹰图片",
+		"tools":        []any{map[string]any{"type": "image_generation", "model": "gpt-image-2"}},
+		"instructions": codexImageGenerationBridgeText,
+	})
+	if err != nil {
+		t.Fatalf("marshal request body: %v", err)
+	}
+	account := &auth.Account{DBID: 990004, AccessToken: "access-token", AccountID: "acct-990004"}
+
+	resp, err := ExecuteRequest(context.Background(), account, body, "", "", "sk-test", nil, headers, true)
+	if err != nil {
+		t.Fatalf("ExecuteRequest() error = %v", err)
+	}
+	_ = resp.Body.Close()
+	if wsCalled {
+		t.Fatal("hosted image request used WebSocket upstream, want HTTP")
+	}
+
+	got := <-captured
+	if got.lite != "" {
+		t.Fatalf("hosted image request forwarded %s = %q, want standard Responses HTTP", codexResponsesLiteHeader, got.lite)
+	}
+	if !gjson.GetBytes(got.body, `tools.#(type=="image_generation")`).Exists() {
+		t.Fatalf("hosted image_generation tool was stripped: %s", got.body)
+	}
+	if instructions := gjson.GetBytes(got.body, "instructions").String(); !strings.Contains(instructions, codexImageGenerationBridgeMarker) {
+		t.Fatalf("image bridge instructions were stripped: %s", got.body)
 	}
 }
 

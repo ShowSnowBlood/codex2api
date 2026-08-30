@@ -424,6 +424,58 @@ func TestRawResponsesBodyShouldForceHTTPForImageGeneration(t *testing.T) {
 	}
 }
 
+func TestResponsesBodyShouldUseStandardHTTPForHostedImageGeneration(t *testing.T) {
+	cases := []struct {
+		name string
+		body []byte
+		want bool
+	}{
+		{
+			name: "hosted_tool_with_natural_intent",
+			body: []byte(`{"model":"gpt-5.6-sol","input":"生成一张老鹰图片","tools":[{"type":"image_generation","model":"gpt-image-2"}]}`),
+			want: true,
+		},
+		{
+			name: "hosted_tool_with_explicit_choice",
+			body: []byte(`{"model":"gpt-5.6-sol","input":"draw","tools":[{"type":"image_generation"}],"tool_choice":{"type":"image_generation"}}`),
+			want: true,
+		},
+		{
+			name: "injected_hosted_tool_without_intent",
+			body: []byte(`{"model":"gpt-5.6-sol","input":"解释这段代码","tools":[{"type":"image_generation"}]}`),
+			want: false,
+		},
+		{
+			name: "natural_intent_without_hosted_tool",
+			body: []byte(`{"model":"gpt-5.6-sol","input":"生成一张老鹰图片"}`),
+			want: false,
+		},
+		{
+			name: "lite_hosted_tool_carrier_is_not_standard_tool",
+			body: []byte(`{"model":"gpt-5.6-sol","input":[{"type":"additional_tools","tools":[{"type":"image_generation"}]},{"type":"message","role":"user","content":"生成一张老鹰图片"}]}`),
+			want: false,
+		},
+		{
+			name: "client_namespace_takes_precedence",
+			body: []byte(`{"model":"gpt-5.6-sol","input":"生成一张老鹰图片","tools":[{"type":"image_generation"},{"type":"namespace","name":"image_gen"}]}`),
+			want: false,
+		},
+		{
+			name: "lite_client_namespace_takes_precedence",
+			body: []byte(`{"model":"gpt-5.6-sol","input":[{"type":"additional_tools","tools":[{"type":"namespace","name":"image_gen"}]},{"type":"message","role":"user","content":"生成一张老鹰图片"}],"tools":[{"type":"image_generation"}]}`),
+			want: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := responsesBodyShouldUseStandardHTTPForHostedImageGeneration(tc.body); got != tc.want {
+				t.Fatalf("responsesBodyShouldUseStandardHTTPForHostedImageGeneration() = %v, want %v for %s", got, tc.want, tc.body)
+			}
+		})
+	}
+}
+
 func TestStripResponsesImageGenerationToolRemovesInjectedTool(t *testing.T) {
 	// PrepareResponsesBody 默认给普通请求注入 image_generation 工具 + 桥接 instructions；WS 路径需全部剥离。
 	prepared, _ := PrepareResponsesBody([]byte(`{"model":"gpt-5.5","input":"hello"}`))
