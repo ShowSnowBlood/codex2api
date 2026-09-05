@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"os"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -37,7 +38,7 @@ func TestContinuousRetryReplaySpillsAndRemovesTemporaryFile(t *testing.T) {
 		t.Fatal("expected replay to spill to a temporary file")
 	}
 	fileName := replay.file.Name()
-	if _, err := os.Stat(fileName); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(fileName); runtime.GOOS != "windows" && !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("temporary file directory entry still exists after spill")
 	}
 	var downstream bytes.Buffer

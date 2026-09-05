@@ -3259,21 +3259,22 @@ type Store struct {
 	proxyRoundRobin      uint64              // 轮询计数器
 
 	// Fast scheduler POC（默认关闭，通过环境变量启用）
-	fastScheduler            atomic.Pointer[FastScheduler]
-	fastSchedulerEnabled     atomic.Bool
-	routingSchedulersMu      sync.RWMutex
-	routingSchedulers        map[int64]*routingSchedulerEntry
-	routingSchedulerAccounts int
-	routingSchedulerAliases  int
-	routingGeneration        atomic.Uint64
-	indexedMissFallbackNS    atomic.Int64
-	schedulerEngine          atomic.Value // string: legacy / shadow / indexed
-	schedulerMetrics         *schedulerRuntimeMetrics
-	availability             atomic.Pointer[availabilityHub]
-	schedulerOutboxStarted   atomic.Bool
-	dispatchReconcileStateMu sync.Mutex
-	dispatchReconcileDone    chan struct{}
-	dispatchReconciledAt     int64
+	fastScheduler             atomic.Pointer[FastScheduler]
+	fastSchedulerEnabled      atomic.Bool
+	routingSchedulersMu       sync.RWMutex
+	routingSchedulers         map[int64]*routingSchedulerEntry
+	routingSchedulerAccounts  int
+	routingSchedulerAliases   int
+	routingSchedulerAccessSeq atomic.Int64
+	routingGeneration         atomic.Uint64
+	indexedMissFallbackNS     atomic.Int64
+	schedulerEngine           atomic.Value // string: legacy / shadow / indexed
+	schedulerMetrics          *schedulerRuntimeMetrics
+	availability              atomic.Pointer[availabilityHub]
+	schedulerOutboxStarted    atomic.Bool
+	dispatchReconcileStateMu  sync.Mutex
+	dispatchReconcileDone     chan struct{}
+	dispatchReconciledAt      int64
 
 	// Codex 上游 WebSocket 相关（默认全部关闭，不影响现有 HTTP 路径）
 	codexForceWebsocket atomic.Bool // 强制 Codex 上游走 WebSocket（复用连接池）

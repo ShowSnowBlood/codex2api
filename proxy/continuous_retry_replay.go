@@ -29,6 +29,7 @@ var (
 type continuousRetryReplay struct {
 	memory      bytes.Buffer
 	file        *os.File
+	filePath    string
 	size        int64
 	memoryLimit int64
 	totalLimit  int64
@@ -87,11 +88,11 @@ func (r *continuousRetryReplay) Write(data []byte) (int, error) {
 		if err != nil {
 			return 0, errContinuousRetryReplayStorage
 		}
-		// The open descriptor is sufficient for replay. Removing the directory
-		// entry immediately prevents abandoned attempts from leaving files behind.
-		if err := os.Remove(file.Name()); err != nil {
-			_ = file.Close()
-			return 0, errContinuousRetryReplayStorage
+		// Unix can unlink the open file immediately. Windows keeps the directory
+		// entry until the descriptor closes, so retain the path for Close instead.
+		filePath := file.Name()
+		if err := os.Remove(filePath); err != nil {
+			r.filePath = filePath
 		}
 		r.file = file
 		if r.memory.Len() > 0 {
@@ -160,10 +161,17 @@ func (r *continuousRetryReplay) Close() error {
 	r.memory.Reset()
 	var closeErr error
 	if r.file != nil {
+		filePath := r.filePath
 		if err := r.file.Close(); err != nil {
 			closeErr = errContinuousRetryReplayStorage
 		}
 		r.file = nil
+		if filePath != "" {
+			if err := os.Remove(filePath); err != nil && !os.IsNotExist(err) {
+				closeErr = errContinuousRetryReplayStorage
+			}
+			r.filePath = ""
+		}
 	}
 	return closeErr
 }
