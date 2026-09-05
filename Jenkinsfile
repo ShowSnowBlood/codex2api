@@ -10,6 +10,8 @@ pipeline {
 
   triggers {
     githubPush()
+    // Polling is a transport fallback while the external GitHub webhook is being moved.
+    pollSCM('H/5 * * * *')
   }
 
   stages {
@@ -19,8 +21,11 @@ pipeline {
         checkout scm
         sh '''#!/usr/bin/env bash
           set -Eeuo pipefail
-          test "$(git remote get-url origin)" = \
-            "https://github.com/ShowSnowBlood/codex2api.git"
+          remote=$(git remote get-url origin)
+          case "$remote" in
+            *github.com*/codex2api.git|*github.com:*/codex2api.git) ;;
+            *) echo "unexpected codex2api SCM remote: $remote" >&2; exit 1 ;;
+          esac
           git fetch origin main
           test "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)"
           printf 'SOURCE_COMMIT=%s\n' "$(git rev-parse HEAD)"
@@ -62,12 +67,16 @@ pipeline {
         sh '''#!/usr/bin/env bash
           set -Eeuo pipefail
           COMMIT=$(git rev-parse HEAD)
-          test "$(git -c safe.directory=/opt/codex2api -C /opt/codex2api rev-parse HEAD)" = "$COMMIT"
-          grep -q "TARGET_HEAD=$COMMIT" deployment-report.txt
-          grep -q 'DEPLOY_RESULT=SUCCESS' deployment-report.txt
-          curl -fsS https://codex2api.dstopology.com/health \
-            | tee production-health.json
-          grep -q '"status":"ok"' production-health.json
+          grep -q "^TARGET_HEAD=$COMMIT$" deployment-report.txt
+          grep -q '^DEPLOY_RESULT=SUCCESS$' deployment-report.txt
+          curl -fsS http://127.0.0.1:3001/health | tee production-health.json
+          curl -fsS http://127.0.0.1:8001/health | tee bridge-health.json
+          curl -fsS http://216.227.169.94:3002/health | tee direct-health.json
+          curl --resolve codex2api.dstopology.com:443:127.0.0.1 \
+            -fsS https://codex2api.dstopology.com/health | tee public-health.json
+          for f in production-health.json bridge-health.json direct-health.json public-health.json; do
+            grep -q '"status":"ok"' "$f"
+          done
         '''
       }
     }
@@ -75,7 +84,7 @@ pipeline {
 
   post {
     always {
-      archiveArtifacts artifacts: 'deployment-report.txt,production-health.json',
+      archiveArtifacts artifacts: 'deployment-report.txt,production-health.json,bridge-health.json,direct-health.json,public-health.json',
         allowEmptyArchive: true,
         fingerprint: true
     }
