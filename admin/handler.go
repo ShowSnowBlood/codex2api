@@ -45,21 +45,26 @@ import (
 
 // Handler 管理后台 API 处理器
 type Handler struct {
-	store                  *auth.Store
-	cache                  cache.TokenCache
-	db                     *database.DB
-	cacheCfgStore          responseCacheSettingsStore
-	rateLimiter            *proxy.RateLimiter
-	systemUpdate           *systemUpdater
-	systemUpdateOnce       sync.Once
-	refreshAccount         func(context.Context, int64) error
-	probeUsage             func(context.Context, *auth.Account) error
-	activate5hWindow       func(context.Context, *auth.Account) error
-	executeUsageProbe      usageProbeRequestFunc
-	syncAccountPlanOnReset func(context.Context, *auth.Account) error
-	queryResetCredits      func(context.Context, *auth.Account, string) (*proxy.WhamResetCreditsList, *http.Response, error)
-	consumeResetCredit     func(context.Context, *auth.Account, string, string) (*proxy.WhamResetResult, *http.Response, error)
-	queryWhamDailyUsage    func(context.Context, *auth.Account, string, string, string) (*proxy.WhamDailyUsageResponse, *http.Response, error)
+	store             *auth.Store
+	modelRefreshFuncs map[string]channelModelRefreshFunc // nil = 各渠道默认实现；测试注入用
+	cache             cache.TokenCache
+	db                *database.DB
+	cacheCfgStore     responseCacheSettingsStore
+	rateLimiter       *proxy.RateLimiter
+	systemUpdate      *systemUpdater
+	systemUpdateOnce  sync.Once
+	refreshAccount    func(context.Context, int64) error
+	probeUsage        func(context.Context, *auth.Account) error
+	// executeClaudeUsageProbe is injectable for tests; production uses the
+	// provider-native Anthropic Messages request directly.
+	executeClaudeUsageProbe func(context.Context, *auth.Account, []byte) (*http.Response, error)
+	activate5hWindow        func(context.Context, *auth.Account) error
+	executeUsageProbe       usageProbeRequestFunc
+	syncAccountPlanOnReset  func(context.Context, *auth.Account) error
+	queryResetCredits       func(context.Context, *auth.Account, string) (*proxy.WhamResetCreditsList, *http.Response, error)
+	consumeResetCredit      func(context.Context, *auth.Account, string, string) (*proxy.WhamResetResult, *http.Response, error)
+	queryWhamDailyUsage     func(context.Context, *auth.Account, string, string, string) (*proxy.WhamDailyUsageResponse, *http.Response, error)
+	sendCodexInvite         func(context.Context, *auth.Account, string, string, string, []string) (*proxy.CodexInviteResult, error)
 	// 列表 page-stats 发现当前页缺少官方结算快照时，按账号做即时回补；
 	// last/in-flight 避免翻页或前端重试把同一号打爆上游，failedAt 给持续
 	// 失败的账号更长的冷却，syncedOnce 记录「成功同步过但上游没有数据」
@@ -128,6 +133,9 @@ type Handler struct {
 	// accountCachesGen 在账号变更时递增;重建协程安装快照前校验代数,
 	// 防止变更前就开始读库的在途重建把旧数据写回缓存。
 	accountCachesGen atomic.Uint64
+	// Claude 用量采样只改变 Claude 列表投影；独立代数避免频繁采样让
+	// Codex/Grok/Antigravity 的大池快照无谓失效。
+	claudeAccountCachesGen atomic.Uint64
 
 	// 分析图表使用固定大小的聚合结果，避免把完整号池传给浏览器。与账号
 	// 快照分开缓存，只有展开分析区或 Dashboard runway 时才会构建。
@@ -163,15 +171,6 @@ type Handler struct {
 	// Agent Identity 导入互斥锁：串行化 runtime_id 的数据库查重与插入，
 	// 防止并发请求在“检查不存在”后同时建号。
 	agentIdentityImportMu sync.Mutex
-
-	// Paid subscription mutations are experimental and disabled by default.
-	// 开关由管理后台设置持有：数据库显式值优先，未设置过才回落到环境变量。
-	subscriptionUpgradeEnabled       atomic.Bool
-	subscriptionUpgradeEnvDefault    bool
-	subscriptionUpgradeClientFactory func(*auth.Account, string) subscriptionUpgradeUpstream
-	subscriptionUpgradeQuoteMu       sync.Mutex
-	subscriptionUpgradeQuotes        map[string]subscriptionUpgradeQuoteRecord
-	subscriptionUpgradeLocks         sync.Map
 }
 
 type responseCacheSettingsStore interface {
@@ -332,8 +331,10 @@ func (h *Handler) probeImportedAccountUsage(ctx context.Context, accountID int64
 		log.Printf("导入账号 %d 用量采样失败 (%s): %v", accountID, source, err)
 		return
 	}
-	// Agent Identity 无 OAuth 身份合并需求（无 RT/AT），探针后直接返回。
-	if account.IsCodexAgentIdentity() {
+	// Agent Identity 无 OAuth 身份合并需求（无 RT/AT），Claude 也使用
+	// Anthropic account UUID 而非 ChatGPT workspace 身份；两者都不能进入
+	// Codex 的 email+workspace 查重链。
+	if !shouldMergeImportedIdentity(account) {
 		return
 	}
 	// AT / codex_at 账号的 OAuth 身份（email + 有效工作区）在插入时无法从
@@ -343,6 +344,10 @@ func (h *Handler) probeImportedAccountUsage(ctx context.Context, accountID int64
 	// 合并按 email + 有效工作区身份进行；Chatgpt-Account-Id 覆盖代表独立路由。
 	// 数据库生命周期 ctx 与串行合并锁（防并发导入互相软删）。
 	h.mergeRefreshedDuplicateIntoExistingContext(ctx, accountID, source)
+}
+
+func shouldMergeImportedIdentity(account *auth.Account) bool {
+	return account != nil && !account.IsCodexAgentIdentity() && !account.IsClaudeOAuth()
 }
 
 func (h *Handler) startDBBackgroundTask(task func(context.Context)) bool {
@@ -847,6 +852,13 @@ func (h *Handler) mergeRefreshedDuplicateIntoExistingContext(parent context.Cont
 		log.Printf("合并导入账号 %d 凭证到已有账号 %d 失败: %v", newID, oldID, err)
 		return false
 	}
+	// 新凭证刚在刷新/探针里验证过可用，旧账号此前的 error / 401 unauthorized 态
+	// 已经过时：不清掉的话，重授权后的 RT 被合并进来、新账号被软删，用户看到的
+	// 却是旧账号继续挂着"未授权"直到自适应冷却到期（issue #618）。与 JWT 可解出
+	// 身份、走 upsertOAuthIdentityAccount 的导入路径对齐；限速冷却不受影响。
+	if h.clearReimportedAccountErrorState(ctx, oldRow, "合并凭证") {
+		log.Printf("合并导入账号 %d 凭证时已清除已有账号 %d 的错误/401 状态", newID, oldID)
+	}
 	// 先软删新账号、再重载旧账号：reloadTokenAccount 会异步触发旧账号的
 	// 探针→再合并，若此刻新账号仍活跃，反向查重会把旧账号合并进新账号，
 	// 两边都被软删。软删前置让后续任何查重都看不到新账号。
@@ -940,6 +952,8 @@ func parseUsageChannel(c *gin.Context) string {
 		return database.UpstreamChannelGrok
 	case database.UpstreamChannelAntigravity:
 		return database.UpstreamChannelAntigravity
+	case database.UpstreamChannelClaude:
+		return database.UpstreamChannelClaude
 	}
 	return ""
 }
@@ -947,28 +961,23 @@ func parseUsageChannel(c *gin.Context) string {
 // NewHandler 创建管理后台处理器
 func NewHandler(store *auth.Store, db *database.DB, tc cache.TokenCache, rl *proxy.RateLimiter, adminSecretEnv string) *Handler {
 	handler := &Handler{
-		store:                     store,
-		cache:                     tc,
-		db:                        db,
-		cacheCfgStore:             db,
-		rateLimiter:               rl,
-		cpuSampler:                newCPUSampler(),
-		startedAt:                 time.Now(),
-		databaseDriver:            db.Driver(),
-		databaseLabel:             db.Label(),
-		cacheDriver:               tc.Driver(),
-		cacheLabel:                tc.Label(),
-		adminSecretEnv:            adminSecretEnv,
-		imageProxy:                proxy.NewHandler(store, db, nil, nil),
-		chartCacheData:            make(map[string]*chartCacheEntry),
-		accountListCache:          make(map[string]*accountListSnapshot),
-		accountAnalysisCache:      make(map[string]*accountAnalysisCacheEntry),
-		subscriptionUpgradeQuotes: make(map[string]subscriptionUpgradeQuoteRecord),
-		subscriptionUpgradeClientFactory: func(account *auth.Account, proxyURL string) subscriptionUpgradeUpstream {
-			return proxy.NewChatGPTSubscriptionUpgradeClient(account, proxyURL)
-		},
+		store:                store,
+		cache:                tc,
+		db:                   db,
+		cacheCfgStore:        db,
+		rateLimiter:          rl,
+		cpuSampler:           newCPUSampler(),
+		startedAt:            time.Now(),
+		databaseDriver:       db.Driver(),
+		databaseLabel:        db.Label(),
+		cacheDriver:          tc.Driver(),
+		cacheLabel:           tc.Label(),
+		adminSecretEnv:       adminSecretEnv,
+		imageProxy:           proxy.NewHandler(store, db, nil, nil),
+		chartCacheData:       make(map[string]*chartCacheEntry),
+		accountListCache:     make(map[string]*accountListSnapshot),
+		accountAnalysisCache: make(map[string]*accountAnalysisCacheEntry),
 	}
-	handler.initSubscriptionUpgradeGate()
 	if handler.imageProxy != nil {
 		handler.imageProxy.SetRuntimeCache(tc)
 	}
@@ -979,6 +988,7 @@ func NewHandler(store *auth.Store, db *database.DB, tc cache.TokenCache, rl *pro
 	handler.queryResetCredits = proxy.QueryWhamResetCredits
 	handler.consumeResetCredit = proxy.ConsumeResetCreditParsed
 	handler.queryWhamDailyUsage = proxy.QueryWhamDailyUsage
+	handler.sendCodexInvite = proxy.SendCodexInvite
 	handler.whamDailyBackfillLast = make(map[int64]time.Time)
 	handler.whamDailyBackfillInFlight = make(map[int64]struct{})
 	handler.whamDailyBackfillFailedAt = make(map[int64]time.Time)
@@ -1046,11 +1056,6 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 	api.GET("/accounts/page-stats", h.GetAccountPageStats)
 	api.GET("/accounts/live", h.GetAccountLiveState)
 	api.GET("/accounts/:id", h.GetAccount)
-	api.GET("/accounts/:id/subscription", h.GetAccountSubscription)
-	api.POST("/accounts/:id/subscription/upgrade-quotes", h.CreateSubscriptionUpgradeQuote)
-	api.POST("/accounts/:id/subscription/upgrades", h.CreateSubscriptionUpgrade)
-	api.GET("/subscription-upgrades/:operation_id", h.GetSubscriptionUpgradeOperation)
-	api.POST("/subscription-upgrades/:operation_id/verify", h.VerifySubscriptionUpgradeOperation)
 	api.POST("/accounts", h.AddAccount)
 	api.POST("/accounts/at", h.AddATAccount)
 	api.POST("/accounts/codex/agent-identity", h.ImportCodexAgentIdentity)
@@ -1070,6 +1075,12 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 	api.POST("/accounts/grok/import", h.BatchImportGrokAccounts)
 	api.POST("/accounts/grok/oauth/auth-url", h.GenerateGrokAuthURL)        // 兼容旧客户端
 	api.POST("/accounts/grok/oauth/exchange-code", h.ExchangeGrokOAuthCode) // 兼容旧客户端
+	api.POST("/accounts/claude/oauth/auth-url", h.GenerateClaudeAuthURL)
+	api.POST("/accounts/claude/oauth/exchange-code", h.ExchangeClaudeOAuthCode)
+	api.POST("/accounts/claude/import", h.ImportClaudeToken)
+	api.GET("/accounts/claude/export", h.ExportClaudeAccounts)
+	api.POST("/accounts/:id/claude/models", h.RefreshClaudeModels)
+	api.POST("/accounts/claude/models/refresh", h.RefreshAllClaudeModels)
 	api.POST("/accounts/antigravity", h.AddAntigravityAccount)
 	api.POST("/accounts/antigravity/models", h.FetchAntigravityModels)
 	api.POST("/accounts/antigravity/batch-models", h.BatchUpdateAntigravityModels)
@@ -1120,6 +1131,9 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 	api.POST("/accounts/:id/invite", h.SendInvite)
 	api.GET("/accounts/:id/invite/eligibility", h.GetInviteEligibility)
 	api.GET("/accounts/:id/invite/tracking", h.GetInviteTracking)
+	api.POST("/accounts/invite/recipients/check", h.CheckInviteRecipients)
+	api.GET("/accounts/invite/plan", h.GetInviteGuidePlan)
+	api.POST("/accounts/invite/plan/probe", h.ProbeInviteGuidePlan)
 	api.GET("/accounts/:id/test", h.TestConnection)
 	api.GET("/accounts/:id/usage", h.GetAccountUsage)
 	api.POST("/accounts/:id/usage/refresh", h.RefreshAccountUsage)
@@ -1173,7 +1187,14 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 	api.GET("/ops/errors/summary", h.GetOpsErrorSummary)
 	api.GET("/settings", h.GetSettings)
 	api.PUT("/settings", h.UpdateSettings)
+	api.GET("/settings/claude-config", h.GetClaudeConfig)
+	api.PUT("/settings/claude-config", h.UpdateClaudeConfig)
+	api.POST("/settings/claude-config/cli-version/sync", h.SyncClaudeCLIVersion)
 	api.GET("/settings/observed-instructions", h.GetObservedInstructions)
+	api.GET("/settings/invite-guide", h.GetInviteGuideSettings)
+	api.PUT("/settings/invite-guide", h.UpdateInviteGuideSettings)
+	api.GET("/settings/visible-channels", h.GetVisibleChannelsSettings)
+	api.PUT("/settings/visible-channels", h.UpdateVisibleChannelsSettings)
 	api.POST("/settings/background-upload", h.UploadBackgroundAsset)
 	api.POST("/settings/image-storage/test", h.TestImageStorageConnection)
 	api.GET("/prompt-filter/logs", h.ListPromptFilterLogs)
@@ -1220,6 +1241,7 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 	api.POST("/prompt-filter/intelligence/candidates/:id/dismiss", h.DismissPromptIntelligenceCandidate)
 	api.GET("/models", h.ListModels)
 	api.POST("/models/sync", h.SyncModels)
+	api.POST("/models/refresh-all", h.RefreshAllModels)
 	api.POST("/codex-cli-version/sync", h.SyncCodexCLIVersion)
 	api.GET("/model-pricing", h.ListModelPricing)
 	api.PUT("/model-pricing", h.UpdateModelPricing)
@@ -1395,6 +1417,7 @@ func summarizeDashboardAccounts(rows []*database.AccountRow, runtimeAccounts []*
 		database.UpstreamChannelCodex:       {},
 		database.UpstreamChannelGrok:        {},
 		database.UpstreamChannelAntigravity: {},
+		database.UpstreamChannelClaude:      {},
 	}
 	counts.total = len(rows)
 	for _, row := range rows {
@@ -1409,6 +1432,8 @@ func summarizeDashboardAccounts(rows []*database.AccountRow, runtimeAccounts []*
 			channel = database.UpstreamChannelGrok
 		} else if strings.EqualFold(upstreamType, auth.UpstreamAntigravity) {
 			channel = database.UpstreamChannelAntigravity
+		} else if strings.EqualFold(upstreamType, auth.UpstreamClaude) {
+			channel = database.UpstreamChannelClaude
 		}
 		usingCredits := false
 		acc := runtimeByID[row.ID]
@@ -1422,6 +1447,8 @@ func summarizeDashboardAccounts(rows []*database.AccountRow, runtimeAccounts []*
 			usingCredits = acc.UsingCredits()
 			if acc.IsGrokAPI() {
 				channel = database.UpstreamChannelGrok
+			} else if acc.IsClaudeOAuth() {
+				channel = database.UpstreamChannelClaude
 			}
 		}
 		perChannel := channelCounts[channel]
@@ -1463,6 +1490,11 @@ func isDashboardUnsampledAccount(row *database.AccountRow, acc *auth.Account) bo
 		if status == "unauthorized" || status == "error" {
 			return false
 		}
+		if acc.IsClaudeOAuth() && row != nil &&
+			strings.TrimSpace(row.GetCredential(auth.ClaudeUsageProbeAtCredentialKey)) != "" &&
+			strings.TrimSpace(row.GetCredential(auth.ClaudeUsageProbeErrorCredentialKey)) == "" {
+			return false
+		}
 		return !snapshot.UsagePercent5hValid && !snapshot.UsagePercent7dValid
 	}
 	if row == nil {
@@ -1476,6 +1508,11 @@ func isDashboardUnsampledAccount(row *database.AccountRow, acc *auth.Account) bo
 	}
 	status := strings.ToLower(strings.TrimSpace(row.Status))
 	if status == "unauthorized" || status == "error" {
+		return false
+	}
+	if strings.EqualFold(upstreamType, auth.UpstreamClaude) &&
+		strings.TrimSpace(row.GetCredential(auth.ClaudeUsageProbeAtCredentialKey)) != "" &&
+		strings.TrimSpace(row.GetCredential(auth.ClaudeUsageProbeErrorCredentialKey)) == "" {
 		return false
 	}
 	return true
@@ -1521,6 +1558,7 @@ type accountResponse struct {
 	OpenAIResponsesAPI            bool                        `json:"openai_responses_api,omitempty"`
 	GrokAPI                       bool                        `json:"grok_api,omitempty"`
 	AntigravityAPI                bool                        `json:"antigravity_api,omitempty"`
+	ClaudeAPI                     bool                        `json:"claude_api,omitempty"`
 	AntigravityAuthKind           string                      `json:"antigravity_auth_kind,omitempty"`
 	AgentIdentity                 bool                        `json:"agent_identity,omitempty"`
 	GrokAuthKind                  string                      `json:"grok_auth_kind,omitempty"`
@@ -1540,6 +1578,15 @@ type accountResponse struct {
 	ModelMapping                  string                      `json:"model_mapping,omitempty"`
 	CodexClientMetadataMode       string                      `json:"codex_client_metadata_mode,omitempty"`
 	CodexFingerprintMode          string                      `json:"codex_fingerprint_mode,omitempty"`
+	ClaudeFingerprintMode         string                      `json:"claude_fingerprint_mode,omitempty"`
+	ClaudeUserAgent               string                      `json:"claude_user_agent,omitempty"`
+	ClaudeClientPlatform          string                      `json:"claude_client_platform,omitempty"`
+	ClaudeVersionPolicy           string                      `json:"claude_version_policy,omitempty"`
+	ClaudeClientVersion           string                      `json:"claude_client_version,omitempty"`
+	ClaudeClientPlatformOverride  string                      `json:"claude_client_platform_override,omitempty"`
+	ClaudeVersionPolicyOverride   string                      `json:"claude_version_policy_override,omitempty"`
+	ClaudeClientVersionOverride   string                      `json:"claude_client_version_override,omitempty"`
+	Timezone                      string                      `json:"timezone,omitempty"`
 	CustomHeaders                 map[string]string           `json:"custom_headers,omitempty"`
 	HealthTier                    string                      `json:"health_tier"`
 	SchedulerScore                float64                     `json:"scheduler_score"`
@@ -1554,6 +1601,10 @@ type accountResponse struct {
 	UpdatedAt                     string                      `json:"updated_at"`
 	CodexUsageUpdatedAt           string                      `json:"codex_usage_updated_at,omitempty"`
 	Codex5HUsageUpdatedAt         string                      `json:"codex_5h_usage_updated_at,omitempty"`
+	ClaudeUsageProbeAt            string                      `json:"claude_usage_probe_at,omitempty"`
+	ClaudeUsageProbeError         string                      `json:"claude_usage_probe_error,omitempty"`
+	ClaudeUsageWindows            []auth.ClaudeUsageWindow    `json:"claude_usage_windows,omitempty"`
+	ClaudeUsageWindowsProbed      bool                        `json:"claude_usage_windows_probed,omitempty"` // 已跑过 OAuth usage 采样(前端据此只回填从未采样的旧行)
 	ActiveRequests                int64                       `json:"active_requests"`
 	OccupiedRequests              int64                       `json:"occupied_requests"`
 	SessionSlotBufferEnabled      bool                        `json:"session_slot_buffer_enabled"`
@@ -1904,6 +1955,7 @@ type accountLiteResponse struct {
 	ATOnly             bool   `json:"at_only"`
 	OpenAIResponsesAPI bool   `json:"openai_responses_api"`
 	GrokAPI            bool   `json:"grok_api"`
+	ClaudeAPI          bool   `json:"claude_api"`
 	AgentIdentity      bool   `json:"agent_identity"`
 	GrokAuthKind       string `json:"grok_auth_kind,omitempty"`
 }
@@ -1927,6 +1979,7 @@ func (h *Handler) listAccountsLite(c *gin.Context, ctx context.Context) {
 		upstreamType := strings.TrimSpace(row.GetCredential("upstream_type"))
 		isOpenAIResponsesAccount := strings.EqualFold(upstreamType, auth.UpstreamOpenAIResponses)
 		isGrokAccount := strings.EqualFold(upstreamType, auth.UpstreamGrok)
+		isClaudeAccount := strings.EqualFold(upstreamType, auth.UpstreamClaude)
 		grokAuthKind := ""
 		if isGrokAccount {
 			if strings.TrimSpace(row.GetCredential("api_key")) != "" {
@@ -1955,9 +2008,10 @@ func (h *Handler) listAccountsLite(c *gin.Context, ctx context.Context) {
 			Status:             status,
 			Enabled:            row.Enabled,
 			ProxyURL:           row.ProxyURL,
-			ATOnly:             !isOpenAIResponsesAccount && !isGrokAccount && row.GetCredential("refresh_token") == "" && row.GetCredential("access_token") != "",
+			ATOnly:             !isOpenAIResponsesAccount && !isGrokAccount && !isClaudeAccount && row.GetCredential("refresh_token") == "" && row.GetCredential("access_token") != "",
 			OpenAIResponsesAPI: isOpenAIResponsesAccount,
 			GrokAPI:            isGrokAccount,
+			ClaudeAPI:          isClaudeAccount,
 			AgentIdentity:      isAgentIdentityCredentialRow(row),
 			GrokAuthKind:       grokAuthKind,
 		})
@@ -1982,6 +2036,11 @@ type updateAccountSchedulerReq struct {
 	ProxyURL                json.RawMessage `json:"proxy_url"`
 	CustomHeaders           json.RawMessage `json:"custom_headers"`
 	CodexFingerprintMode    json.RawMessage `json:"codex_fingerprint_mode"`
+	ClaudeFingerprintMode   json.RawMessage `json:"claude_fingerprint_mode"`
+	ClaudeClientPlatform    json.RawMessage `json:"claude_client_platform"`
+	ClaudeVersionPolicy     json.RawMessage `json:"claude_version_policy"`
+	ClaudeClientVersion     json.RawMessage `json:"claude_client_version"`
+	Timezone                json.RawMessage `json:"timezone"`
 }
 
 type accountSchedulerUpdate struct {
@@ -2001,6 +2060,11 @@ type accountSchedulerUpdate struct {
 	ProxyURL                database.OptionalString
 	CustomHeaders           optionalCustomHeaders
 	CodexFingerprintMode    database.OptionalString
+	ClaudeFingerprintMode   database.OptionalString
+	ClaudeClientPlatform    database.OptionalString
+	ClaudeVersionPolicy     database.OptionalString
+	ClaudeClientVersion     database.OptionalString
+	Timezone                database.OptionalString
 	CredentialUpdates       map[string]interface{}
 }
 
@@ -2072,6 +2136,41 @@ func parseAccountSchedulerUpdate(req updateAccountSchedulerReq) (accountSchedule
 	if err != nil {
 		return accountSchedulerUpdate{}, err
 	}
+	claudeFingerprintMode, err := parseOptionalStringField(req.ClaudeFingerprintMode, "claude_fingerprint_mode", validateClaudeFingerprintMode)
+	if err != nil {
+		return accountSchedulerUpdate{}, err
+	}
+	if claudeFingerprintMode.Set {
+		claudeFingerprintMode.Value = auth.NormalizeClaudeFingerprintMode(claudeFingerprintMode.Value)
+	}
+	claudeClientPlatform, err := parseOptionalStringField(req.ClaudeClientPlatform, "claude_client_platform", validateClaudeClientPlatform)
+	if err != nil {
+		return accountSchedulerUpdate{}, err
+	}
+	if claudeClientPlatform.Set {
+		claudeClientPlatform.Value = string(auth.ClaudeClientPlatform(strings.ToLower(strings.TrimSpace(claudeClientPlatform.Value))))
+	}
+	claudeVersionPolicy, err := parseOptionalStringField(req.ClaudeVersionPolicy, "claude_version_policy", validateClaudeVersionPolicy)
+	if err != nil {
+		return accountSchedulerUpdate{}, err
+	}
+	if claudeVersionPolicy.Set {
+		claudeVersionPolicy.Value = string(auth.ClaudeVersionPolicy(strings.ToLower(strings.TrimSpace(claudeVersionPolicy.Value))))
+	}
+	claudeClientVersion, err := parseOptionalStringField(req.ClaudeClientVersion, "claude_client_version", validateClaudeClientVersion)
+	if err != nil {
+		return accountSchedulerUpdate{}, err
+	}
+	if claudeClientVersion.Set {
+		claudeClientVersion.Value = strings.TrimSpace(claudeClientVersion.Value)
+	}
+	if claudeVersionPolicy.Set && (claudeVersionPolicy.Value == string(auth.ClaudeVersionPolicyFixed) || claudeVersionPolicy.Value == string(auth.ClaudeVersionPolicyMinimum)) && (!claudeClientVersion.Set || claudeClientVersion.Value == "") {
+		return accountSchedulerUpdate{}, errors.New("claude_client_version is required for fixed/minimum policy")
+	}
+	timezoneField, err := parseOptionalStringField(req.Timezone, "timezone", validateAccountTimezone)
+	if err != nil {
+		return accountSchedulerUpdate{}, err
+	}
 	if codexFingerprintMode.Set {
 		codexFingerprintMode.Value = auth.NormalizeCodexFingerprintMode(codexFingerprintMode.Value)
 	}
@@ -2081,6 +2180,21 @@ func parseAccountSchedulerUpdate(req updateAccountSchedulerReq) (accountSchedule
 	}
 	if codexFingerprintMode.Set {
 		credentialUpdates[auth.CodexFingerprintModeCredentialKey] = codexFingerprintMode.Value
+	}
+	if claudeFingerprintMode.Set {
+		credentialUpdates[auth.ClaudeFingerprintModeCredentialKey] = claudeFingerprintMode.Value
+	}
+	if claudeClientPlatform.Set {
+		credentialUpdates[auth.ClaudeClientPlatformCredentialKey] = claudeClientPlatform.Value
+	}
+	if claudeVersionPolicy.Set {
+		credentialUpdates[auth.ClaudeVersionPolicyCredentialKey] = claudeVersionPolicy.Value
+	}
+	if claudeClientVersion.Set {
+		credentialUpdates[auth.ClaudeClientVersionCredentialKey] = claudeClientVersion.Value
+	}
+	if timezoneField.Set {
+		credentialUpdates["timezone"] = strings.TrimSpace(timezoneField.Value)
 	}
 	if autoPause5hThreshold.Set {
 		credentialUpdates["auto_pause_5h_threshold"] = autoPause5hThreshold.Value
@@ -2136,8 +2250,57 @@ func parseAccountSchedulerUpdate(req updateAccountSchedulerReq) (accountSchedule
 		ProxyURL:                proxyURL,
 		CustomHeaders:           customHeaders,
 		CodexFingerprintMode:    codexFingerprintMode,
+		ClaudeFingerprintMode:   claudeFingerprintMode,
+		ClaudeClientPlatform:    claudeClientPlatform,
+		ClaudeVersionPolicy:     claudeVersionPolicy,
+		ClaudeClientVersion:     claudeClientVersion,
+		Timezone:                timezoneField,
 		CredentialUpdates:       credentialUpdates,
 	}, nil
+}
+
+// validateClaudeFingerprintMode 允许空串(=跟随全局默认),其余必须是 preserve/force。
+func validateClaudeFingerprintMode(value string) error {
+	if auth.IsValidClaudeFingerprintMode(value) {
+		return nil
+	}
+	return fmt.Errorf("claude_fingerprint_mode must be one of: preserve, force")
+}
+
+func validateClaudeClientPlatform(value string) error {
+	if strings.EqualFold(strings.TrimSpace(value), string(auth.ClaudeClientPlatformAny)) || strings.EqualFold(strings.TrimSpace(value), string(auth.ClaudeClientPlatformCLIOnly)) || strings.TrimSpace(value) == "" {
+		return nil
+	}
+	return fmt.Errorf("claude_client_platform must be any or claude_code_cli_only")
+}
+
+func validateClaudeVersionPolicy(value string) error {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "", string(auth.ClaudeVersionPolicyPassthrough), string(auth.ClaudeVersionPolicyFixed), string(auth.ClaudeVersionPolicyMinimum):
+		return nil
+	default:
+		return fmt.Errorf("claude_version_policy must be passthrough, fixed, or minimum")
+	}
+}
+
+func validateClaudeClientVersion(value string) error {
+	if strings.TrimSpace(value) == "" {
+		return nil
+	}
+	_, err := auth.CompareClaudeClientVersions(strings.TrimSpace(value), strings.TrimSpace(value))
+	return err
+}
+
+// validateAccountTimezone 允许空串(=清除);非空必须是可加载的 IANA 时区。
+func validateAccountTimezone(value string) error {
+	v := strings.TrimSpace(value)
+	if v == "" {
+		return nil
+	}
+	if _, err := time.LoadLocation(v); err != nil {
+		return fmt.Errorf("timezone must be a valid IANA timezone, e.g. Asia/Shanghai")
+	}
+	return nil
 }
 
 // validateCodexFingerprintMode 允许空串（等价于默认档 off），其余必须是已知档位。
@@ -2164,7 +2327,12 @@ func (u accountSchedulerUpdate) hasChanges() bool {
 		u.SchedulerPriority.Set ||
 		u.ProxyURL.Set ||
 		u.CustomHeaders.Set ||
-		u.CodexFingerprintMode.Set
+		u.CodexFingerprintMode.Set ||
+		u.ClaudeFingerprintMode.Set ||
+		u.ClaudeClientPlatform.Set ||
+		u.ClaudeVersionPolicy.Set ||
+		u.ClaudeClientVersion.Set ||
+		u.Timezone.Set
 }
 
 func optionalBoolFromPtr(value *bool) database.OptionalBool {
@@ -2292,6 +2460,38 @@ func (h *Handler) UpdateAccountScheduler(c *gin.Context) {
 			}
 		}
 	}
+	if update.Timezone.Set {
+		if update.CredentialUpdates == nil {
+			update.CredentialUpdates = make(map[string]interface{})
+		}
+		row, err := h.db.GetAccountByID(ctx, id)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				writeError(c, http.StatusNotFound, "账号不存在")
+				return
+			}
+			writeError(c, http.StatusInternalServerError, "查询账号失败: "+err.Error())
+			return
+		}
+		applied, err := prepareClaudeTimezoneCredentialUpdateWithHeaders(row, update.Timezone.Value, update.CredentialUpdates, func() map[string]string {
+			if update.CustomHeaders.Set {
+				return update.CustomHeaders.Values
+			}
+			return nil
+		}())
+		if err != nil {
+			writeError(c, http.StatusBadRequest, err.Error())
+			return
+		}
+		if applied {
+			if headers, ok := update.CredentialUpdates["custom_headers"].(map[string]string); ok {
+				// The timezone path owns the final safe identity snapshot even
+				// when the request also supplied custom_headers; use that same
+				// snapshot for duplicate checks and immediate runtime updates.
+				update.CustomHeaders = optionalCustomHeaders{Set: true, Values: headers}
+			}
+		}
+	}
 
 	if update.CustomHeaders.Set {
 		h.mergeDuplicateMu.Lock()
@@ -2395,6 +2595,44 @@ func (h *Handler) applyAccountSchedulerRuntimeUpdate(id int64, update accountSch
 	}
 	if update.CustomHeaders.Set {
 		h.store.ApplyAccountCustomHeaders(id, update.CustomHeaders.Values)
+	} else if update.Timezone.Set {
+		// A Claude timezone edit rebuilds the restricted identity headers in
+		// CredentialUpdates; publish the same snapshot immediately instead of
+		// waiting for the scheduler outbox/restart to refresh runtime state.
+		if headers, ok := update.CredentialUpdates["custom_headers"].(map[string]string); ok {
+			h.store.ApplyAccountCustomHeaders(id, headers)
+		}
+	}
+	if update.ClaudeFingerprintMode.Set {
+		h.store.ApplyAccountClaudeFingerprintMode(id, update.ClaudeFingerprintMode.Value)
+	}
+	if update.ClaudeClientPlatform.Set || update.ClaudeVersionPolicy.Set || update.ClaudeClientVersion.Set {
+		policy := auth.ClaudeClientPolicy{}
+		if update.ClaudeClientPlatform.Set {
+			policy.Platform = auth.ClaudeClientPlatform(update.ClaudeClientPlatform.Value)
+		}
+		if update.ClaudeVersionPolicy.Set {
+			policy.VersionPolicy = auth.ClaudeVersionPolicy(update.ClaudeVersionPolicy.Value)
+		}
+		if update.ClaudeClientVersion.Set {
+			policy.ClientVersion = update.ClaudeClientVersion.Value
+		}
+		// Empty fields mean inherit global. The runtime account is updated with
+		// only the explicitly changed values by reading its current overrides.
+		if account := h.store.FindByID(id); account != nil {
+			account.Mu().RLock()
+			if !update.ClaudeClientPlatform.Set {
+				policy.Platform = auth.ClaudeClientPlatform(account.ClaudeClientPlatformOverride)
+			}
+			if !update.ClaudeVersionPolicy.Set {
+				policy.VersionPolicy = auth.ClaudeVersionPolicy(account.ClaudeVersionPolicyOverride)
+			}
+			if !update.ClaudeClientVersion.Set {
+				policy.ClientVersion = account.ClaudeClientVersionOverride
+			}
+			account.Mu().RUnlock()
+		}
+		h.store.ApplyAccountClaudeClientPolicy(id, policy)
 	}
 	if update.CodexFingerprintMode.Set {
 		h.store.ApplyAccountCodexFingerprintMode(id, update.CodexFingerprintMode.Value)
@@ -2597,7 +2835,11 @@ func accountCredentialWorkspaceRouteKeys(row *database.AccountRow) []string {
 	return tokenCredentialSeedWorkspaceRouteKeys(tokenCredentialSeedFromAccountRow(row))
 }
 
-func (h *Handler) existingCredentialWorkspaceRouteKeys(ctx context.Context) (map[string]bool, error) {
+// existingCredentialWorkspaceRouteOwners 返回「凭证工作区路由键 → 持有该凭证的
+// 活跃账号 ID」。去重命中时调用方凭 ID 回查账号状态，决定是普通跳过还是
+// 复活一个处于异常态的旧账号。同一路由理论上只有一个活跃账号；万一有多个
+// （allow_duplicate 导入过），保留先遇到的那个即可。
+func (h *Handler) existingCredentialWorkspaceRouteOwners(ctx context.Context) (map[string]int64, error) {
 	if h == nil || h.db == nil {
 		return nil, fmt.Errorf("database is not configured")
 	}
@@ -2605,13 +2847,29 @@ func (h *Handler) existingCredentialWorkspaceRouteKeys(ctx context.Context) (map
 	if err != nil {
 		return nil, err
 	}
-	keys := make(map[string]bool, len(rows))
+	owners := make(map[string]int64, len(rows))
 	for _, row := range rows {
 		for _, key := range accountCredentialWorkspaceRouteKeys(row) {
-			keys[key] = true
+			if _, exists := owners[key]; !exists {
+				owners[key] = row.ID
+			}
 		}
 	}
-	return keys, nil
+	return owners, nil
+}
+
+// reviveDuplicateRouteOwner 在按凭证路由去重命中已有账号后，尝试复活它（仅当
+// 该账号处于 error / unauthorized 态）。返回 true 表示已复活，调用方应计入
+// "更新"而非"重复"。
+func (h *Handler) reviveDuplicateRouteOwner(ctx context.Context, ownerID int64, source string) bool {
+	if h == nil || h.db == nil || ownerID <= 0 {
+		return false
+	}
+	row, err := h.db.GetAccountByID(ctx, ownerID)
+	if err != nil || row == nil {
+		return false
+	}
+	return h.reviveReimportedAccount(ctx, row, source)
 }
 
 func (h *Handler) findCredentialWorkspaceRouteDuplicate(ctx context.Context, seed tokenCredentialSeed, excludeID int64) (int64, error) {
@@ -3063,7 +3321,8 @@ func splitAccountCredentialLines(raw string, sanitize bool) []string {
 // accountCredentialDedup 跟踪 RT/ST 原文去重（用于 RT/ST 单账号/批量添加路径）。
 // 身份型（OAuth）去重在文件导入与 AT 路径单独处理，这里只覆盖加入时无法解出身份的 RT/ST。
 type accountCredentialDedup struct {
-	existingRoutes map[string]bool
+	// existingOwners 路由键 → 库里持有该凭证的活跃账号 ID。
+	existingOwners map[string]int64
 	seenRoutes     map[string]bool
 }
 
@@ -3071,17 +3330,16 @@ func (h *Handler) newAccountCredentialDedup(ctx context.Context) *accountCredent
 	d := &accountCredentialDedup{
 		seenRoutes: make(map[string]bool),
 	}
-	existingRoutes, err := h.existingCredentialWorkspaceRouteKeys(ctx)
+	existingOwners, err := h.existingCredentialWorkspaceRouteOwners(ctx)
 	if err != nil {
 		log.Printf("查询已有凭证工作区路由失败: %v", err)
-		existingRoutes = make(map[string]bool)
+		existingOwners = make(map[string]int64)
 	}
-	d.existingRoutes = existingRoutes
+	d.existingOwners = existingOwners
 	return d
 }
 
-// checkAndMark 返回 true 表示该 seed 与已有库或本批次重复（应跳过）；非重复时记录其凭证。
-func (d *accountCredentialDedup) checkAndMark(seed tokenCredentialSeed) bool {
+func (d *accountCredentialDedup) routeKeys(seed tokenCredentialSeed) []string {
 	keys := make([]string, 0, 2)
 	if key := credentialWorkspaceRouteKey("rt", seed.refreshToken, seed.customHeaders); key != "" {
 		keys = append(keys, key)
@@ -3089,15 +3347,26 @@ func (d *accountCredentialDedup) checkAndMark(seed tokenCredentialSeed) bool {
 	if key := credentialWorkspaceRouteKey("st", seed.sessionToken, seed.customHeaders); key != "" {
 		keys = append(keys, key)
 	}
+	return keys
+}
+
+// checkAndMarkOwner 返回该 seed 是否与已有库或本批次重复（应跳过）；非重复时
+// 记录其凭证。重复命中库里已有账号时一并返回该账号 ID（本批次内部重复返回
+// 0），供调用方判断是否复活异常态旧账号。
+func (d *accountCredentialDedup) checkAndMarkOwner(seed tokenCredentialSeed) (bool, int64) {
+	keys := d.routeKeys(seed)
 	for _, key := range keys {
-		if d.existingRoutes[key] || d.seenRoutes[key] {
-			return true
+		if ownerID, ok := d.existingOwners[key]; ok && ownerID > 0 {
+			return true, ownerID
+		}
+		if d.seenRoutes[key] {
+			return true, 0
 		}
 	}
 	for _, key := range keys {
 		d.seenRoutes[key] = true
 	}
-	return false
+	return false, 0
 }
 
 // AddAccount 添加新账号（支持批量：refresh_token/session_token 按行分割）
@@ -3199,6 +3468,7 @@ func (h *Handler) AddAccount(c *gin.Context) {
 	successCount := 0
 	failCount := 0
 	duplicateCount := 0
+	revivedCount := 0
 	createdIDs := &importedAccountIDs{}
 	pending := make([]*auth.Account, 0, len(seeds))
 
@@ -3215,10 +3485,17 @@ func (h *Handler) AddAccount(c *gin.Context) {
 			name = fmt.Sprintf("%s-%d", req.Name, i+1)
 		}
 
-		if dedup != nil && dedup.checkAndMark(seed) {
-			duplicateCount++
-			log.Printf("添加账号 %d 已存在（RT/ST 重复），跳过", i+1)
-			continue
+		if dedup != nil {
+			if duplicate, ownerID := dedup.checkAndMarkOwner(seed); duplicate {
+				// 同一凭证再添加一次且旧账号正挂在 error / 401 态：视为要求复活。
+				if h.reviveDuplicateRouteOwner(ctx, ownerID, "manual_add") {
+					revivedCount++
+					continue
+				}
+				duplicateCount++
+				log.Printf("添加账号 %d 已存在（RT/ST 重复），跳过", i+1)
+				continue
+			}
 		}
 
 		id, err := h.db.InsertAccountWithCredentials(ctx, name, h.newCodexAccountCredentials(seed), req.ProxyURL)
@@ -3236,9 +3513,12 @@ func (h *Handler) AddAccount(c *gin.Context) {
 	h.commitImportedRuntimeAccounts(pending, "manual_add", req.SkipRefresh)
 
 	// 记录安全审计日志
-	security.SecurityAuditLog("ACCOUNTS_ADDED", fmt.Sprintf("success=%d duplicate=%d failed=%d ip=%s", successCount, duplicateCount, failCount, c.ClientIP()))
+	security.SecurityAuditLog("ACCOUNTS_ADDED", fmt.Sprintf("success=%d updated=%d duplicate=%d failed=%d ip=%s", successCount, revivedCount, duplicateCount, failCount, c.ClientIP()))
 
 	msg := fmt.Sprintf("成功添加 %d 个账号", successCount)
+	if revivedCount > 0 {
+		msg += fmt.Sprintf("，%d 个已有账号已恢复", revivedCount)
+	}
 	if duplicateCount > 0 {
 		msg += fmt.Sprintf("，%d 个重复跳过", duplicateCount)
 	}
@@ -3252,13 +3532,18 @@ func (h *Handler) AddAccount(c *gin.Context) {
 		msg += "，但分组绑定失败: " + err.Error()
 	}
 
+	newAccountIDs := createdIDs.snapshot()
+	h.scheduleInviteGuideProbes(ctx, newAccountIDs)
+
 	c.JSON(http.StatusOK, gin.H{
 		"message":      msg,
 		"success":      successCount,
+		"updated":      revivedCount,
 		"duplicate":    duplicateCount,
 		"failed":       failCount,
 		"bound_groups": boundGroups,
 		"group_ids":    groupIDs,
+		"created_ids":  newAccountIDs,
 	})
 }
 
@@ -3269,10 +3554,17 @@ func (h *Handler) streamAddAccounts(c *gin.Context, req addAccountReq, seeds []t
 	successCount := 0
 	failCount := 0
 	duplicateCount := 0
+	revivedCount := 0
 	sendImportEvent(c, importEvent{
 		Type: "progress", Current: 0, Total: total,
-		Success: 0, Duplicate: 0, Failed: 0,
+		Success: 0, Updated: 0, Duplicate: 0, Failed: 0,
 	})
+	progress := func(current int) {
+		sendImportEvent(c, importEvent{
+			Type: "progress", Current: current, Total: total,
+			Success: successCount, Updated: revivedCount, Duplicate: duplicateCount, Failed: failCount,
+		})
+	}
 
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 30*time.Second)
 	defer cancel()
@@ -3292,23 +3584,24 @@ func (h *Handler) streamAddAccounts(c *gin.Context, req addAccountReq, seeds []t
 			name = fmt.Sprintf("%s-%d", req.Name, i+1)
 		}
 
-		if dedup != nil && dedup.checkAndMark(seed) {
-			duplicateCount++
-			sendImportEvent(c, importEvent{
-				Type: "progress", Current: i + 1, Total: total,
-				Success: successCount, Duplicate: duplicateCount, Failed: failCount,
-			})
-			continue
+		if dedup != nil {
+			if duplicate, ownerID := dedup.checkAndMarkOwner(seed); duplicate {
+				// 同一凭证再添加一次且旧账号正挂在 error / 401 态：视为要求复活。
+				if h.reviveDuplicateRouteOwner(ctx, ownerID, "manual_add") {
+					revivedCount++
+				} else {
+					duplicateCount++
+				}
+				progress(i + 1)
+				continue
+			}
 		}
 
 		id, err := h.db.InsertAccountWithCredentials(ctx, name, h.newCodexAccountCredentials(seed), req.ProxyURL)
 		if err != nil {
 			log.Printf("批量添加账号 %d 失败: %v", i+1, err)
 			failCount++
-			sendImportEvent(c, importEvent{
-				Type: "progress", Current: i + 1, Total: total,
-				Success: successCount, Duplicate: duplicateCount, Failed: failCount,
-			})
+			progress(i + 1)
 			continue
 		}
 
@@ -3316,26 +3609,27 @@ func (h *Handler) streamAddAccounts(c *gin.Context, req addAccountReq, seeds []t
 		createdIDs.add(id)
 		pending = append(pending, h.newCodexAccountFromSeed(id, req.ProxyURL, seed))
 
-		sendImportEvent(c, importEvent{
-			Type: "progress", Current: i + 1, Total: total,
-			Success: successCount, Duplicate: duplicateCount, Failed: failCount,
-		})
+		progress(i + 1)
 	}
 	h.db.BatchInsertAccountEventsAsync(createdIDs.snapshot(), "added", "manual")
 	h.commitImportedRuntimeAccounts(pending, "manual_add", req.SkipRefresh)
 
-	security.SecurityAuditLog("ACCOUNTS_ADDED", fmt.Sprintf("success=%d duplicate=%d failed=%d ip=%s", successCount, duplicateCount, failCount, c.ClientIP()))
+	security.SecurityAuditLog("ACCOUNTS_ADDED", fmt.Sprintf("success=%d updated=%d duplicate=%d failed=%d ip=%s", successCount, revivedCount, duplicateCount, failCount, c.ClientIP()))
 	// 绑定必须在 complete 事件之前完成：前端收到 complete 就会刷新列表。
 	if err := h.bindImportedAccountGroups(ctx, createdIDs.snapshot(), groupIDs); err != nil {
 		sendImportEvent(c, importEvent{
 			Type: "progress", Current: total, Total: total,
-			Success: successCount, Duplicate: duplicateCount, Failed: failCount,
+			Success: successCount, Updated: revivedCount, Duplicate: duplicateCount, Failed: failCount,
 			Warning: "账号已添加，但分组绑定失败: " + err.Error(),
 		})
 	}
+	newAccountIDs := createdIDs.snapshot()
+	h.scheduleInviteGuideProbes(ctx, newAccountIDs)
+
 	sendImportEvent(c, importEvent{
 		Type: "complete", Current: total, Total: total,
-		Success: successCount, Duplicate: duplicateCount, Failed: failCount,
+		Success: successCount, Updated: revivedCount, Duplicate: duplicateCount, Failed: failCount,
+		CreatedIDs: newAccountIDs,
 	})
 }
 
@@ -3434,11 +3728,11 @@ func (h *Handler) AddATAccount(c *gin.Context) {
 	// 按 access_token 原文去重；身份型 AT 由 upsertOAuthIdentityAccount 按 OAuth 身份
 	//（email + 有效工作区）去重/更新。显式 Chatgpt-Account-Id 可把同一 AT
 	// 拆成多个独立工作区路由；同一路由仍会更新已有账号。
-	existingATRoutes := make(map[string]bool)
+	existingATRoutes := make(map[string]int64)
 	seenATRoutes := make(map[string]bool)
 	workspaceOverrideKnown := openaiidentity.WorkspaceOverrideFromHeaders(customHeaders) != ""
 	if !req.AllowDuplicate || workspaceOverrideKnown {
-		if got, err := h.existingCredentialWorkspaceRouteKeys(ctx); err != nil {
+		if got, err := h.existingCredentialWorkspaceRouteOwners(ctx); err != nil {
 			log.Printf("查询已有凭证工作区路由失败: %v", err)
 		} else {
 			existingATRoutes = got
@@ -3459,7 +3753,7 @@ func (h *Handler) AddATAccount(c *gin.Context) {
 			customHeaders:  customHeaders,
 		})
 		if seed.email != "" && effectiveWorkspaceIDFromSeed(seed) != "" {
-			id, updated, newAcc, err := h.upsertOAuthIdentityAccountDeferred(ctx, name, req.ProxyURL, seed, "manual_at")
+			id, updated, newAcc, err := h.upsertOAuthIdentityAccountDeferred(ctx, name, req.ProxyURL, seed, "manual_at", overwriteAccountProxy)
 			if err != nil {
 				log.Printf("添加 AT 账号 %d 失败: %v", i+1, err)
 				failCount++
@@ -3480,7 +3774,12 @@ func (h *Handler) AddATAccount(c *gin.Context) {
 
 		if !req.AllowDuplicate || workspaceOverrideKnown {
 			routeKey := credentialWorkspaceRouteKey("at", at, seed.customHeaders)
-			if existingATRoutes[routeKey] || seenATRoutes[routeKey] {
+			if ownerID, exists := existingATRoutes[routeKey]; exists || seenATRoutes[routeKey] {
+				// 同一 AT 再添加一次且旧账号正挂在 error / 401 态：视为要求复活。
+				if exists && h.reviveDuplicateRouteOwner(ctx, ownerID, "manual_at") {
+					updatedCount++
+					continue
+				}
 				duplicateCount++
 				log.Printf("AT 账号 %d 已存在（access_token 与目标工作区重复），跳过", i+1)
 				continue
@@ -3553,11 +3852,11 @@ func (h *Handler) streamAddATAccounts(c *gin.Context, req addATAccountReq, token
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 30*time.Second)
 	defer cancel()
 
-	existingATRoutes := make(map[string]bool)
+	existingATRoutes := make(map[string]int64)
 	seenATRoutes := make(map[string]bool)
 	workspaceOverrideKnown := openaiidentity.WorkspaceOverrideFromHeaders(req.CustomHeaders) != ""
 	if !req.AllowDuplicate || workspaceOverrideKnown {
-		if got, err := h.existingCredentialWorkspaceRouteKeys(ctx); err != nil {
+		if got, err := h.existingCredentialWorkspaceRouteOwners(ctx); err != nil {
 			log.Printf("查询已有凭证工作区路由失败: %v", err)
 		} else {
 			existingATRoutes = got
@@ -3583,7 +3882,7 @@ func (h *Handler) streamAddATAccounts(c *gin.Context, req addATAccountReq, token
 
 		seed := normalizeTokenCredentialSeed(tokenCredentialSeed{accessToken: at, allowDuplicate: req.AllowDuplicate, customHeaders: req.CustomHeaders})
 		if seed.email != "" && effectiveWorkspaceIDFromSeed(seed) != "" {
-			id, updated, newAcc, err := h.upsertOAuthIdentityAccountDeferred(ctx, name, req.ProxyURL, seed, "manual_at")
+			id, updated, newAcc, err := h.upsertOAuthIdentityAccountDeferred(ctx, name, req.ProxyURL, seed, "manual_at", overwriteAccountProxy)
 			if err != nil {
 				log.Printf("添加 AT 账号 %d 失败: %v", i+1, err)
 				failCount++
@@ -3603,8 +3902,13 @@ func (h *Handler) streamAddATAccounts(c *gin.Context, req addATAccountReq, token
 
 		if !req.AllowDuplicate || workspaceOverrideKnown {
 			routeKey := credentialWorkspaceRouteKey("at", at, seed.customHeaders)
-			if existingATRoutes[routeKey] || seenATRoutes[routeKey] {
-				duplicateCount++
+			if ownerID, exists := existingATRoutes[routeKey]; exists || seenATRoutes[routeKey] {
+				// 同一 AT 再添加一次且旧账号正挂在 error / 401 态：视为要求复活。
+				if exists && h.reviveDuplicateRouteOwner(ctx, ownerID, "manual_at") {
+					updatedCount++
+				} else {
+					duplicateCount++
+				}
 				progress(i + 1)
 				continue
 			}
@@ -4055,8 +4359,9 @@ type updateAccountModelsRequest struct {
 	Models []string `json:"models"`
 }
 
-// UpdateAccountModels 设置 Codex OAuth 账号的支持模型白名单。
-// 空数组 = 清空白名单，放行全部模型；非空时调度器只会把白名单内模型的请求派给该账号。
+// UpdateAccountModels 设置 OAuth 账号的支持模型白名单。
+// Claude 账号仅接受 claude-* 原生模型；空数组 = 清空白名单，放行全部模型；
+// 非空时调度器只会把白名单内模型的请求派给该账号。
 func (h *Handler) UpdateAccountModels(c *gin.Context) {
 	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
 	if err != nil {
@@ -4085,7 +4390,11 @@ func (h *Handler) UpdateAccountModels(c *gin.Context) {
 		writeError(c, http.StatusNotFound, "账号不在运行时池中")
 		return
 	}
-	if account.IsRelayStyle() {
+	if err := validateAccountModelsForAccount(account, models); err != nil {
+		writeError(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	if account.IsRelayStyle() && !account.IsClaudeOAuth() {
 		writeError(c, http.StatusBadRequest, "中转/Grok 账号请在账号设置中编辑模型列表")
 		return
 	}
@@ -4101,8 +4410,29 @@ func (h *Handler) UpdateAccountModels(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"models": models})
 }
 
+// validateAccountModelsForAccount keeps provider-specific model namespaces
+// out of the shared account-model endpoint. An empty list intentionally clears
+// the override; a non-empty Claude allowlist must contain only native
+// claude-* IDs so a stale Codex/Grok entry can never make a Claude account
+// appear routable for an incompatible protocol.
+func validateAccountModelsForAccount(account *auth.Account, models []string) error {
+	if account == nil || !account.IsClaudeOAuth() {
+		return nil
+	}
+	for _, model := range models {
+		model = strings.TrimSpace(model)
+		if !strings.HasPrefix(strings.ToLower(model), "claude-") {
+			return fmt.Errorf("Claude 账号模型必须使用 claude-* 原生模型: %s", model)
+		}
+	}
+	return nil
+}
+
 // SyncAccountUpstreamModels 用账号自身凭据实时拉取上游模型清单，
-// 返回该账号真实可用的模型 slug 列表。只读不落库，由管理端确认后再保存为白名单。
+// 返回该账号真实可用的模型 slug 列表。账号白名单本身只读不落库，由管理端确认后再保存；
+// 但清单里注册表尚不认识的模型会顺手学习进注册表（只增不改不删，与客户端刷新
+// 选单时的学习同一实现）：否则 Trusted Access for Cyber 这类只有个别账号才有的模型
+// 探测看得见、保存进白名单后 /v1/models 却不列、调用直接报模型不存在（issue #624）。
 func (h *Handler) SyncAccountUpstreamModels(c *gin.Context) {
 	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
 	if err != nil {
@@ -4133,6 +4463,18 @@ func (h *Handler) SyncAccountUpstreamModels(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"models": result.Models, "state": result.State, "errors": result.Errors})
 		return
 	}
+	if account.IsClaudeOAuth() {
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 30*time.Second)
+		defer cancel()
+		models, fetchErr := auth.NewClaudeAuth(h.store.ResolveProxyForAccount(account)).FetchModels(ctx, account.GetAccessToken())
+		if fetchErr != nil {
+			writeError(c, http.StatusBadGateway, fmt.Sprintf("拉取 Claude 上游模型清单失败: %s", fetchErr.Error()))
+			return
+		}
+		models = auth.NormalizeAccountModels(models)
+		c.JSON(http.StatusOK, gin.H{"models": models})
+		return
+	}
 	if account.IsOpenAIResponsesAPI() {
 		writeError(c, http.StatusBadRequest, "OpenAI Responses API 账号请使用账号设置中的模型同步")
 		return
@@ -4150,6 +4492,12 @@ func (h *Handler) SyncAccountUpstreamModels(c *gin.Context) {
 	if len(models) == 0 {
 		writeError(c, http.StatusBadGateway, "上游模型清单未返回可用模型")
 		return
+	}
+	// 学习失败只记日志，不影响本次探测结果的返回。
+	if added, learnErr := proxy.LearnModelsFromManifest(ctx, h.db, manifest.Body, time.Now().UTC()); learnErr != nil {
+		log.Printf("[账号 %d] 模型清单学习失败（不影响探测结果）: %v", id, learnErr)
+	} else if len(added) > 0 {
+		log.Printf("[账号 %d] 已从上游模型清单学习 %d 个新模型进注册表: %s", id, len(added), strings.Join(added, ", "))
 	}
 	c.JSON(http.StatusOK, gin.H{"models": models})
 }
@@ -4178,6 +4526,43 @@ type importToken struct {
 	agentTaskID     string
 	chatgptUserID   string
 	agentFedRAMP    bool
+	// proxyURL 是导入文件里携带的代理，仅在 import_proxy 打开时生效。
+	// 它绝不能进 importTokenSeed / 去重指纹：同一个账号换了代理仍然是同一个账号，
+	// 参与指纹会让它被当成两条独立记录导入两遍。
+	proxyURL     string
+	proxyLabel   string
+	proxyEnabled *bool
+}
+
+// importSettings 汇总一次导入请求的表单开关。这些开关要穿过"入口 → 4 个格式
+// 解析函数 → importAccountsCommon"三层，继续用位置参数堆叠会越加越长。
+type importSettings struct {
+	// defaultProxyURL 是表单里填的代理：文件没带代理、或没开 importProxies 时的兜底。
+	defaultProxyURL string
+	// importProxies 打开后采用文件内携带的代理，并把它们注册进代理池。
+	importProxies  bool
+	allowDuplicate bool
+	customHeaders  map[string]string
+}
+
+// proxyForToken 返回该条目最终生效的代理：文件内代理优先，缺失时回落表单值。
+func (s importSettings) proxyForToken(t importToken) string {
+	if s.importProxies {
+		if fromFile := strings.TrimSpace(t.proxyURL); fromFile != "" {
+			return fromFile
+		}
+	}
+	return strings.TrimSpace(s.defaultProxyURL)
+}
+
+// proxyOverwritePolicyForToken 决定 upsert 命中已有账号时怎么处理代理绑定。
+// 文件带来的代理是被动数据，不覆盖目标端已有的绑定（那里可能已经做过精细分配）；
+// 表单里填的代理是操作员的显式换绑意图，维持既有的覆盖语义。
+func (s importSettings) proxyOverwritePolicyForToken(t importToken) proxyOverwritePolicy {
+	if s.importProxies && strings.TrimSpace(t.proxyURL) != "" {
+		return preserveAccountProxy
+	}
+	return overwriteAccountProxy
 }
 
 func (t importToken) isAgentIdentity() bool {
@@ -4279,6 +4664,9 @@ type jsonAccountEntry struct {
 	Codex5HResetAt        string                 `json:"codex_5h_reset_at"`
 	Codex5HUsageUpdatedAt string                 `json:"codex_5h_usage_updated_at"`
 	CodexUsageUpdatedAt   string                 `json:"codex_usage_updated_at"`
+	ProxyURL              string                 `json:"proxy_url"`
+	ProxyLabel            string                 `json:"proxy_label"`
+	ProxyEnabled          *bool                  `json:"proxy_enabled"`
 }
 
 type jsonAccountUser struct {
@@ -4300,6 +4688,20 @@ type sub2apiImportPayload struct {
 type sub2apiAccountEntry struct {
 	Name        string                    `json:"name"`
 	Credentials sub2apiAccountCredentials `json:"credentials"`
+	// 代理是账号属性而不是凭据，不同导出实现有的写在条目根上、有的塞进
+	// credentials，两处都收，根上的优先。
+	ProxyURL     string `json:"proxy_url"`
+	ProxyLabel   string `json:"proxy_label"`
+	ProxyEnabled *bool  `json:"proxy_enabled"`
+}
+
+// proxyFields 返回该条目最终采用的代理三件套：条目根优先，回退到 credentials。
+// URL 决定用哪一组，避免根上只写了 label 却把 URL 从 credentials 拿过来配错。
+func (a sub2apiAccountEntry) proxyFields() (string, string, *bool) {
+	if url := strings.TrimSpace(a.ProxyURL); url != "" {
+		return url, strings.TrimSpace(a.ProxyLabel), a.ProxyEnabled
+	}
+	return strings.TrimSpace(a.Credentials.ProxyURL), strings.TrimSpace(a.Credentials.ProxyLabel), a.Credentials.ProxyEnabled
 }
 
 type sub2apiAccountCredentials struct {
@@ -4333,6 +4735,9 @@ type sub2apiAccountCredentials struct {
 	Codex5HResetAt        string                 `json:"codex_5h_reset_at"`
 	Codex5HUsageUpdatedAt string                 `json:"codex_5h_usage_updated_at"`
 	CodexUsageUpdatedAt   string                 `json:"codex_usage_updated_at"`
+	ProxyURL              string                 `json:"proxy_url"`
+	ProxyLabel            string                 `json:"proxy_label"`
+	ProxyEnabled          *bool                  `json:"proxy_enabled"`
 }
 
 type importJSONScalarString string
@@ -4523,6 +4928,9 @@ func jsonAccountEntriesToTokens(entries []jsonAccountEntry) []importToken {
 			agentNode = agentIdentityNodeFromFlatCredentials(entry.AuthMode, entry.AgentRuntimeID, entry.AgentPrivateKey, entry.AgentTaskID, accID, entry.ChatGPTUserID, email, planType, entry.AgentFedRAMP)
 		}
 		if tok, ok := agentIdentityImportTokenFromNode(agentNode, name); ok {
+			tok.proxyURL = strings.TrimSpace(entry.ProxyURL)
+			tok.proxyLabel = strings.TrimSpace(entry.ProxyLabel)
+			tok.proxyEnabled = entry.ProxyEnabled
 			tokens = append(tokens, tok)
 			continue
 		}
@@ -4545,6 +4953,9 @@ func jsonAccountEntriesToTokens(entries []jsonAccountEntry) []importToken {
 				codex5HResetAt:        strings.TrimSpace(entry.Codex5HResetAt),
 				codex5HUsageUpdatedAt: strings.TrimSpace(entry.Codex5HUsageUpdatedAt),
 				codexUsageUpdatedAt:   strings.TrimSpace(entry.CodexUsageUpdatedAt),
+				proxyURL:              strings.TrimSpace(entry.ProxyURL),
+				proxyLabel:            strings.TrimSpace(entry.ProxyLabel),
+				proxyEnabled:          entry.ProxyEnabled,
 			})
 		}
 	}
@@ -4583,6 +4994,7 @@ func sub2apiAccountEntryToTokens(account sub2apiAccountEntry) []importToken {
 		planType := firstNonEmpty(c.PlanType, c.PlanTypeCamel, c.Account.PlanType, c.Account.PlanTypeCamel)
 		accID := firstNonEmpty(c.AccountID, c.User.ID, c.Account.ID)
 		expiresAt := firstNonEmpty(c.ExpiresAt.String(), c.Expired.String(), c.Expires.String())
+		proxyURL, proxyLabel, proxyEnabled := account.proxyFields()
 
 		// Agent Identity 条目：无 RT/ST/AT，单独识别。子对象缺失时回退到
 		// 平铺在 credentials 里的 Agent Identity 字段（sub2api 导出形态）。
@@ -4591,6 +5003,9 @@ func sub2apiAccountEntryToTokens(account sub2apiAccountEntry) []importToken {
 			agentNode = agentIdentityNodeFromFlatCredentials(c.AuthMode, c.AgentRuntimeID, c.AgentPrivateKey, c.AgentTaskID, accID, c.ChatGPTUserID, email, planType, c.AgentFedRAMP)
 		}
 		if tok, ok := agentIdentityImportTokenFromNode(agentNode, name); ok {
+			tok.proxyURL = proxyURL
+			tok.proxyLabel = proxyLabel
+			tok.proxyEnabled = proxyEnabled
 			return append(tokens, tok)
 		}
 
@@ -4612,6 +5027,9 @@ func sub2apiAccountEntryToTokens(account sub2apiAccountEntry) []importToken {
 				codex5HResetAt:        strings.TrimSpace(c.Codex5HResetAt),
 				codex5HUsageUpdatedAt: strings.TrimSpace(c.Codex5HUsageUpdatedAt),
 				codexUsageUpdatedAt:   strings.TrimSpace(c.CodexUsageUpdatedAt),
+				proxyURL:              proxyURL,
+				proxyLabel:            proxyLabel,
+				proxyEnabled:          proxyEnabled,
 			})
 		}
 	}
@@ -4733,12 +5151,18 @@ func importTokenOAuthIdentityKey(t importToken, conflicts map[string]bool) strin
 // ImportAccounts 批量导入账号（支持 TXT / JSON）
 func (h *Handler) ImportAccounts(c *gin.Context) {
 	format := c.DefaultPostForm("format", "txt")
-	proxyURL := c.PostForm("proxy_url")
-	allowDuplicate := parseBoolForm(c.PostForm("allow_duplicate"))
 	customHeaders, err := parseCustomHeadersForm(c.PostForm("custom_headers"))
 	if err != nil {
 		writeError(c, http.StatusBadRequest, err.Error())
 		return
+	}
+	settings := importSettings{
+		defaultProxyURL: c.PostForm("proxy_url"),
+		// TXT 系格式一行一个 token，物理上不可能携带代理。这里忽略开关而不是
+		// 报错，免得前端还要跟着格式切换清理该状态。
+		importProxies:  parseBoolForm(c.PostForm("import_proxy")) && (format == "json" || format == "json_at"),
+		allowDuplicate: parseBoolForm(c.PostForm("allow_duplicate")),
+		customHeaders:  customHeaders,
 	}
 	// 分组校验放在解析文件之前：分组 ID 打错时一个账号都不该被导入。
 	groupCtx, groupCancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
@@ -4752,13 +5176,13 @@ func (h *Handler) ImportAccounts(c *gin.Context) {
 
 	switch format {
 	case "json":
-		h.importAccountsJSON(c, proxyURL, allowDuplicate, customHeaders)
+		h.importAccountsJSON(c, settings)
 	case "json_at":
-		h.importAccountsJSONPreferAT(c, proxyURL, allowDuplicate, customHeaders)
+		h.importAccountsJSONPreferAT(c, settings)
 	case "at_txt":
-		h.importAccountsATTXT(c, proxyURL, allowDuplicate, customHeaders)
+		h.importAccountsATTXT(c, settings)
 	default:
-		h.importAccountsTXT(c, proxyURL, allowDuplicate, customHeaders)
+		h.importAccountsTXT(c, settings)
 	}
 }
 
@@ -4840,7 +5264,7 @@ func importTokensFromTextFiles(files []uploadedImportFile, makeToken func(string
 }
 
 // importAccountsTXT 通过 TXT 文件导入（每行一个 RT）
-func (h *Handler) importAccountsTXT(c *gin.Context, proxyURL string, allowDuplicate bool, customHeaders ...map[string]string) {
+func (h *Handler) importAccountsTXT(c *gin.Context, settings importSettings) {
 	files, err := readUploadedImportFiles(c)
 	if err != nil {
 		writeError(c, http.StatusBadRequest, err.Error())
@@ -4855,11 +5279,11 @@ func (h *Handler) importAccountsTXT(c *gin.Context, proxyURL string, allowDuplic
 		return
 	}
 
-	h.importAccountsCommon(c, tokens, proxyURL, allowDuplicate, firstCustomHeaders(customHeaders))
+	h.importAccountsCommon(c, tokens, settings)
 }
 
 // importAccountsJSON 通过 JSON 文件导入（兼容 CLIProxyAPI 凭证格式）
-func (h *Handler) importAccountsJSON(c *gin.Context, proxyURL string, allowDuplicate bool, customHeaders ...map[string]string) {
+func (h *Handler) importAccountsJSON(c *gin.Context, settings importSettings) {
 	if err := c.Request.ParseMultipartForm(32 << 20); err != nil {
 		writeError(c, http.StatusBadRequest, "解析表单失败")
 		return
@@ -4893,12 +5317,12 @@ func (h *Handler) importAccountsJSON(c *gin.Context, proxyURL string, allowDupli
 		return
 	}
 
-	h.importAccountsCommon(c, allTokens, proxyURL, allowDuplicate, firstCustomHeaders(customHeaders))
+	h.importAccountsCommon(c, allTokens, settings)
 }
 
 // importAccountsJSONPreferAT 通过 JSON 文件导入，但只信任 access_token，
 // 用于一些导出工具中 refresh_token / session_token 是占位/重复值的场景。
-func (h *Handler) importAccountsJSONPreferAT(c *gin.Context, proxyURL string, allowDuplicate bool, customHeaders ...map[string]string) {
+func (h *Handler) importAccountsJSONPreferAT(c *gin.Context, settings importSettings) {
 	if err := c.Request.ParseMultipartForm(32 << 20); err != nil {
 		writeError(c, http.StatusBadRequest, "解析表单失败")
 		return
@@ -4939,14 +5363,7 @@ func (h *Handler) importAccountsJSONPreferAT(c *gin.Context, proxyURL string, al
 		return
 	}
 
-	h.importAccountsCommon(c, allTokens, proxyURL, allowDuplicate, firstCustomHeaders(customHeaders))
-}
-
-func firstCustomHeaders(headers []map[string]string) map[string]string {
-	if len(headers) == 0 {
-		return nil
-	}
-	return headers[0]
+	h.importAccountsCommon(c, allTokens, settings)
 }
 
 // importEvent SSE 导入进度事件
@@ -4961,6 +5378,12 @@ type importEvent struct {
 	// Warning 用于「账号已入库、但收尾动作出了问题」这类必须告知却不该当成失败的情况，
 	// 例如导入成功但分组绑定失败。空值时序列化省略，老前端不受影响。
 	Warning string `json:"warning,omitempty"`
+	// CreatedIDs 只在 complete 事件下发，供前端拉取本次导入账号的邀请收益评估。
+	// 空值时省略，老前端不受影响。
+	CreatedIDs []int64 `json:"created_ids,omitempty"`
+	// 代理注册结果，只在开启"导入文件内代理"时非零。同样 omitempty。
+	ProxiesImported int `json:"proxies_imported,omitempty"`
+	ProxiesSkipped  int `json:"proxies_skipped,omitempty"`
 }
 
 // sendImportEvent 推送一条导入进度事件；返回 false 表示下游连接已经写不进去了。
@@ -5028,8 +5451,25 @@ func sendSSEJSON(c *gin.Context, event any) bool {
 }
 
 // importAccountsCommon 公共的去重、并发插入、SSE 进度推送逻辑（支持 RT 和 AT-only 混合导入）
-func (h *Handler) importAccountsCommon(c *gin.Context, tokens []importToken, proxyURL string, allowDuplicate bool, customHeaders ...map[string]string) {
-	importCustomHeaders := firstCustomHeaders(customHeaders)
+func (h *Handler) importAccountsCommon(c *gin.Context, tokens []importToken, settings importSettings) {
+	importCustomHeaders := settings.customHeaders
+	allowDuplicate := settings.allowDuplicate
+
+	// 代理注册必须跑在任何账号入库之前——包括下面的 Agent Identity 分支。
+	// registerImportedProxies 会原地规范化 tokens 上的代理 URL，失败则整次导入
+	// 中止：继续写只会产出一批绑着未入池代理、因而不可调度的账号。
+	// 这里还没进 SSE（setupSSE 在去重之后），可以正常返回 HTTP 错误。
+	var proxyOutcome importProxyOutcome
+	if settings.importProxies {
+		proxyCtx, proxyCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		outcome, err := h.registerImportedProxies(proxyCtx, tokens)
+		proxyCancel()
+		if err != nil {
+			writeError(c, http.StatusInternalServerError, "导入代理失败，未写入任何账号: "+err.Error())
+			return
+		}
+		proxyOutcome = outcome
+	}
 
 	// Agent Identity 条目单独处理（无 RT/ST/AT，按 runtime_id 去重、动态签名），
 	// 从常规 token 流里拆出，计数在收尾时并入总响应。
@@ -5045,7 +5485,7 @@ func (h *Handler) importAccountsCommon(c *gin.Context, tokens []importToken, pro
 	var agentCreatedIDs []int64
 	if len(agentTokens) > 0 {
 		agentCtx, agentCancel := context.WithTimeout(context.Background(), 30*time.Second)
-		agentSuccess, agentDuplicate, agentFailed, agentCreatedIDs = h.importAgentIdentityTokens(agentCtx, agentTokens, proxyURL, allowDuplicate)
+		agentSuccess, agentDuplicate, agentFailed, agentCreatedIDs = h.importAgentIdentityTokens(agentCtx, agentTokens, settings)
 		agentCancel()
 		log.Printf("导入: Agent Identity 条目 %d 个（新增 %d，跳过 %d，失败 %d）", len(agentTokens), agentSuccess, agentDuplicate, agentFailed)
 	}
@@ -5149,6 +5589,21 @@ func (h *Handler) importAccountsCommon(c *gin.Context, tokens []importToken, pro
 	var newTokens []importToken
 	duplicateCount := ambiguousOAuthIdentityCount
 
+	// 命中「凭证一字不差的已有账号」时：账号状态正常计 duplicate 跳过；正挂在
+	// error / 401 unauthorized 态的进复活队列，稍后与新账号一起处理并计入
+	// "更新"——用户把同一份凭证再导一遍，就是在要求把这个号捞回来（issue #618）。
+	// 队列在去重阶段只读状态、不写库，复活动作放到后面的并发闸里执行。
+	var reviveRows []*database.AccountRow
+	queuedReviveIDs := make(map[int64]bool)
+	queueDuplicate := func(row *database.AccountRow) {
+		if row != nil && accountErrorStateNeedsReset(row) && !queuedReviveIDs[row.ID] {
+			queuedReviveIDs[row.ID] = true
+			reviveRows = append(reviveRows, row)
+			return
+		}
+		duplicateCount++
+	}
+
 	workspaceOverrideKnown := openaiidentity.WorkspaceOverrideFromHeaders(importCustomHeaders) != ""
 	if allowDuplicate && !workspaceOverrideKnown {
 		knownCount := 0
@@ -5172,7 +5627,7 @@ func (h *Handler) importAccountsCommon(c *gin.Context, tokens []importToken, pro
 					if err != nil {
 						log.Printf("查询已有 OAuth 账号 %d 失败: %v", duplicateID, err)
 					} else if importAccountCredentialFingerprint(row) == importTokenCredentialFingerprint(t, conflictingChatGPTIDs) {
-						duplicateCount++
+						queueDuplicate(row)
 						continue
 					}
 				}
@@ -5181,10 +5636,11 @@ func (h *Handler) importAccountsCommon(c *gin.Context, tokens []importToken, pro
 		}
 		duplicateCount += knownCount - knownUniqueCount - ambiguousOAuthIdentityCount
 	} else {
-		existingCredentialRoutes, err := h.existingCredentialWorkspaceRouteKeys(dedupeCtx)
+		// 路由键 → 持有者账号 ID；本批次新占的键记 0（无持有者，只用于批内去重）。
+		existingCredentialRoutes, err := h.existingCredentialWorkspaceRouteOwners(dedupeCtx)
 		if err != nil {
 			log.Printf("查询已有凭证工作区路由失败: %v", err)
-			existingCredentialRoutes = make(map[string]bool)
+			existingCredentialRoutes = make(map[string]int64)
 		}
 
 		for _, t := range unique {
@@ -5198,7 +5654,7 @@ func (h *Handler) importAccountsCommon(c *gin.Context, tokens []importToken, pro
 					if err != nil {
 						log.Printf("查询已有 OAuth 账号 %d 失败: %v", duplicateID, err)
 					} else if importAccountCredentialFingerprint(row) == importTokenCredentialFingerprint(t, conflictingChatGPTIDs) {
-						duplicateCount++
+						queueDuplicate(row)
 						continue
 					}
 				}
@@ -5208,19 +5664,29 @@ func (h *Handler) importAccountsCommon(c *gin.Context, tokens []importToken, pro
 
 			routeKeys := importTokenCredentialWorkspaceRouteKeys(t, conflictingChatGPTIDs, importCustomHeaders)
 			isDuplicate := false
+			var ownerID int64
 			for _, key := range routeKeys {
-				if existingCredentialRoutes[key] {
+				if id, exists := existingCredentialRoutes[key]; exists {
 					isDuplicate = true
+					ownerID = id
 					break
 				}
 			}
 			if isDuplicate {
-				duplicateCount++
+				var ownerRow *database.AccountRow
+				if ownerID > 0 {
+					if row, err := h.db.GetAccountByID(dedupeCtx, ownerID); err != nil {
+						log.Printf("查询已有凭证账号 %d 失败: %v", ownerID, err)
+					} else {
+						ownerRow = row
+					}
+				}
+				queueDuplicate(ownerRow)
 				continue
 			}
 			newTokens = append(newTokens, t)
 			for _, key := range routeKeys {
-				existingCredentialRoutes[key] = true
+				existingCredentialRoutes[key] = 0
 			}
 		}
 	}
@@ -5231,20 +5697,28 @@ func (h *Handler) importAccountsCommon(c *gin.Context, tokens []importToken, pro
 	}
 	duplicateCount += agentDuplicate
 
-	log.Printf("导入去重: 总计 %d 条, 数据库已存在 %d 条, 待导入 %d 条", total, duplicateCount, len(newTokens))
+	log.Printf("导入去重: 总计 %d 条, 数据库已存在 %d 条, 待复活 %d 条, 待导入 %d 条", total, duplicateCount, len(reviveRows), len(newTokens))
 
-	if len(newTokens) == 0 {
+	if len(newTokens) == 0 && len(reviveRows) == 0 {
 		// 无常规 token 待导入（可能是纯 Agent Identity 文件）；反映 agent 计数。
 		if err := h.bindImportedAccountGroups(c.Request.Context(), agentCreatedIDs, importGroupIDsFromContext(c)); err != nil {
 			log.Printf("导入: Agent Identity 账号分组绑定失败: %v", err)
 		}
-		c.JSON(http.StatusOK, gin.H{
+		response := gin.H{
 			"message":   fmt.Sprintf("导入完成：新增 %d 个，跳过 %d 个，失败 %d 个", agentSuccess, duplicateCount, agentFailed),
 			"success":   agentSuccess,
 			"duplicate": duplicateCount,
 			"failed":    agentFailed,
 			"total":     total,
-		})
+		}
+		if settings.importProxies {
+			response["proxies_imported"] = proxyOutcome.inserted
+			response["proxies_skipped"] = proxyOutcome.skipped
+			if warning := proxyOutcome.warning(); warning != "" {
+				response["warning"] = warning
+			}
+		}
+		c.JSON(http.StatusOK, response)
 		return
 	}
 
@@ -5296,6 +5770,29 @@ func (h *Handler) importAccountsCommon(c *gin.Context, tokens []importToken, pro
 		func(e importEvent) bool { return sendImportEvent(c, e) },
 	)
 
+	// 复活队列：凭证一字不差、但旧账号正挂在 error / 401 态的重复条目。走同一个
+	// 写库并发闸，复活成功计入"更新"，状态已被别的流程清掉则退回"重复"。
+	// duplicateCount 被进度推送 goroutine 并发读取，这里只能改原子计数。
+	var revivedAsDuplicate int64
+	for _, row := range reviveRows {
+		if !dbLimiter.acquire(context.Background()) {
+			break
+		}
+		wg.Add(1)
+		go func(row *database.AccountRow) {
+			defer wg.Done()
+			defer dbLimiter.release()
+			reviveCtx, reviveCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer reviveCancel()
+			if h.reviveReimportedAccount(reviveCtx, row, "import") {
+				atomic.AddInt64(&updatedCount, 1)
+			} else {
+				atomic.AddInt64(&revivedAsDuplicate, 1)
+			}
+			atomic.AddInt64(&current, 1)
+		}(row)
+	}
+
 	for i, t := range newTokens {
 		if !dbLimiter.acquire(context.Background()) {
 			break
@@ -5306,6 +5803,9 @@ func (h *Handler) importAccountsCommon(c *gin.Context, tokens []importToken, pro
 			defer dbLimiter.release()
 
 			name := tok.name
+			// 文件内代理优先、表单代理兜底；registerImportedProxies 已经把非法值
+			// 清空，所以这里拿到的一定是校验过的 URL。
+			proxyURL := settings.proxyForToken(tok)
 
 			seed := importTokenSeed(tok, conflictingChatGPTIDs)
 			seed.allowDuplicate = allowDuplicate
@@ -5324,7 +5824,7 @@ func (h *Handler) importAccountsCommon(c *gin.Context, tokens []importToken, pro
 				}
 
 				upsertCtx, upsertCancel := context.WithTimeout(context.Background(), 5*time.Second)
-				id, updated, newAcc, err := h.upsertOAuthIdentityAccountDeferred(upsertCtx, name, proxyURL, seed, importSource)
+				id, updated, newAcc, err := h.upsertOAuthIdentityAccountDeferred(upsertCtx, name, proxyURL, seed, importSource, settings.proxyOverwritePolicyForToken(tok))
 				upsertCancel()
 				if err != nil {
 					log.Printf("导入账号 %d/%d 更新或写入失败: %v", idx+1, len(newTokens), err)
@@ -5433,6 +5933,8 @@ func (h *Handler) importAccountsCommon(c *gin.Context, tokens []importToken, pro
 	// 只 close(done) 不等待的话，收尾事件可能和最后一帧进度事件交错，
 	// 前端解析不到 complete，进度条永远停在最后一个百分比。
 	<-progressStopped
+	// 推送 goroutine 已退出，可以安全并入复活失败退回的重复计数。
+	duplicateCount += int(atomic.LoadInt64(&revivedAsDuplicate))
 
 	// 发送完成事件（并入 Agent Identity 计数）
 	suc := int(atomic.LoadInt64(&successCount)) + agentSuccess
@@ -5449,16 +5951,25 @@ func (h *Handler) importAccountsCommon(c *gin.Context, tokens []importToken, pro
 			Warning: "账号已导入，但分组绑定失败: " + err.Error(),
 		})
 	}
+	// 邀请资格探测排在 complete 之前入队，但不等待结果：探测走导入闸门的后台
+	// worker，前端拿到 created_ids 后自行轮询方案接口。阻塞在这里会把一次导入
+	// 的响应拖长到几十秒。
+	h.scheduleInviteGuideProbes(c.Request.Context(), newAccountIDs)
+
 	sendImportEvent(c, importEvent{
 		Type: "complete", Current: total, Total: total,
 		Success: suc, Updated: upd, Duplicate: duplicateCount, Failed: fai,
+		CreatedIDs:      newAccountIDs,
+		ProxiesImported: proxyOutcome.inserted,
+		ProxiesSkipped:  proxyOutcome.skipped,
+		Warning:         proxyOutcome.warning(),
 	})
 
 	log.Printf("导入完成: success=%d, updated=%d, duplicate=%d, failed=%d, total=%d", suc, upd, duplicateCount, fai, total)
 }
 
 // importAccountsATTXT 通过 TXT 文件导入 AT-only 账号（每行一个 Access Token）
-func (h *Handler) importAccountsATTXT(c *gin.Context, proxyURL string, allowDuplicate bool, customHeaders ...map[string]string) {
+func (h *Handler) importAccountsATTXT(c *gin.Context, settings importSettings) {
 	files, err := readUploadedImportFiles(c)
 	if err != nil {
 		writeError(c, http.StatusBadRequest, err.Error())
@@ -5473,7 +5984,7 @@ func (h *Handler) importAccountsATTXT(c *gin.Context, proxyURL string, allowDupl
 		return
 	}
 
-	h.importAccountsCommon(c, tokens, proxyURL, allowDuplicate, firstCustomHeaders(customHeaders))
+	h.importAccountsCommon(c, tokens, settings)
 }
 
 // GetAccountUsage 查询单个账号的用量统计
@@ -5547,6 +6058,25 @@ func (h *Handler) RefreshAccountUsage(c *gin.Context) {
 	if t := account.GetResetSparkAt(); !t.IsZero() {
 		resp["reset_spark_at"] = t.Format(time.RFC3339)
 	}
+	if account.IsClaudeOAuth() && h.db != nil {
+		// The Claude probe records its attempt metadata in credentials. Read the
+		// merged row back so the caller gets the durable timestamp/error even
+		// when the response carried no quota headers.
+		if row, readErr := h.db.GetAccountByID(ctx, id); readErr == nil {
+			if value := row.GetCredential(auth.ClaudeUsageProbeAtCredentialKey); value != "" {
+				resp["claude_usage_probe_at"] = value
+			}
+			if value := row.GetCredential(auth.ClaudeUsageProbeErrorCredentialKey); value != "" {
+				resp["claude_usage_probe_error"] = value
+			}
+			if value := row.GetCredential(auth.ClaudeUsageWindowsCredentialKey); value != "" {
+				resp["claude_usage_windows_probed"] = true
+				if windows := parseClaudeUsageWindows(value); len(windows) > 0 {
+					resp["claude_usage_windows"] = windows
+				}
+			}
+		}
+	}
 	c.JSON(http.StatusOK, resp)
 }
 
@@ -5565,7 +6095,7 @@ type batchUpdateAccountsReq struct {
 
 func (h *Handler) accountOperationIdentity(id int64) (string, string) {
 	h.accountListCacheMu.RLock()
-	for _, channel := range []string{database.UpstreamChannelCodex, database.UpstreamChannelGrok} {
+	for _, channel := range []string{database.UpstreamChannelCodex, database.UpstreamChannelGrok, database.UpstreamChannelAntigravity, database.UpstreamChannelClaude} {
 		snapshot := h.accountListCache[channel]
 		if snapshot == nil {
 			continue
@@ -5631,6 +6161,7 @@ type recycleBinAccountResponse struct {
 	ATOnly             bool     `json:"at_only"`
 	AccessTokenType    string   `json:"access_token_type,omitempty"`
 	OpenAIResponsesAPI bool     `json:"openai_responses_api"`
+	ClaudeAPI          bool     `json:"claude_api"`
 	BaseURL            string   `json:"base_url,omitempty"`
 	Models             []string `json:"models,omitempty"`
 	CreatedAt          string   `json:"created_at"`
@@ -5653,7 +6184,9 @@ func (h *Handler) ListRecycleBinAccounts(c *gin.Context) {
 
 	accounts := make([]recycleBinAccountResponse, 0, len(rows))
 	for _, row := range rows {
-		isOpenAIResponsesAccount := strings.EqualFold(strings.TrimSpace(row.GetCredential("upstream_type")), auth.UpstreamOpenAIResponses)
+		upstreamType := strings.TrimSpace(row.GetCredential("upstream_type"))
+		isOpenAIResponsesAccount := strings.EqualFold(upstreamType, auth.UpstreamOpenAIResponses)
+		isClaudeAccount := strings.EqualFold(upstreamType, auth.UpstreamClaude)
 		email := row.GetCredential("email")
 		baseURL := row.GetCredential("base_url")
 		if isOpenAIResponsesAccount && email == "" {
@@ -5668,9 +6201,10 @@ func (h *Handler) ListRecycleBinAccounts(c *gin.Context) {
 			Name:               row.Name,
 			Email:              email,
 			PlanType:           planType,
-			ATOnly:             !isOpenAIResponsesAccount && row.GetCredential("refresh_token") == "" && row.GetCredential("access_token") != "",
+			ATOnly:             !isOpenAIResponsesAccount && !isClaudeAccount && row.GetCredential("refresh_token") == "" && row.GetCredential("access_token") != "",
 			AccessTokenType:    accountAccessTokenType(row),
 			OpenAIResponsesAPI: isOpenAIResponsesAccount,
+			ClaudeAPI:          isClaudeAccount,
 			BaseURL:            baseURL,
 			Models:             row.GetCredentialStringSlice("models"),
 			CreatedAt:          row.CreatedAt.Format(time.RFC3339),
@@ -8196,6 +8730,10 @@ var knownAPIKeyPlanFilters = map[string]struct{}{
 	"api": {}, "supergrok": {}, "x_basic": {}, "x_premium": {},
 	"x_premium_plus": {}, "supergrok_heavy": {}, "supergrok_lite": {},
 	"supergrok_plus": {},
+	// Claude OAuth profile tiers. Keep these independent from Codex/Grok
+	// labels so a Claude-bound key's plan gate survives normalization.
+	"claude": {}, "max": {}, "max-5x": {}, "max-20x": {},
+	"enterprise": {}, "business": {},
 }
 
 // cleanPlanAllow 归一账号套餐白名单:小写去空白、丢弃未知值并去重。
@@ -8386,8 +8924,6 @@ type settingsResponse struct {
 	AutoActivate5hWindowEnabled         bool   `json:"auto_activate_5h_window_enabled"`
 	ProxyPoolEnabled                    bool   `json:"proxy_pool_enabled"`
 	FastSchedulerEnabled                bool   `json:"fast_scheduler_enabled"`
-	SubscriptionUpgradesEnabled         bool   `json:"subscription_upgrades_enabled"`
-	SubscriptionUpgradesEnvDefault      bool   `json:"subscription_upgrades_env_default"`
 	SchedulerEngine                     string `json:"scheduler_engine"`
 	CodexForceWebsocket                 bool   `json:"codex_force_websocket"`
 	CodexRequestCompression             bool   `json:"codex_request_compression"`
@@ -8418,24 +8954,27 @@ type settingsResponse struct {
 	CodexCLIVersionSyncEnabled          bool   `json:"codex_cli_version_sync_enabled"`
 	CodexCLIVersionSyncIntervalHours    int    `json:"codex_cli_version_sync_interval_hours"`
 	CodexSyncedCLIVersion               string `json:"codex_synced_cli_version"`
-	SchedulerMode                       string `json:"scheduler_mode"`
-	AffinityMode                        string `json:"affinity_mode"`
-	SessionAffinitySpread               bool   `json:"session_affinity_spread"`
-	SessionSlotBufferEnabled            bool   `json:"session_slot_buffer_enabled"`
-	SessionSlotBufferSeconds            int    `json:"session_slot_buffer_seconds"`
-	GrokAffinityMode                    string `json:"grok_affinity_mode"`
-	GrokProbeEnabled                    bool   `json:"grok_probe_enabled"`
-	GrokProbeIntervalMinutes            int    `json:"grok_probe_interval_minutes"`
-	GrokMaxRateLimitRetries             int    `json:"grok_max_rate_limit_retries"`
-	GrokFollowUpEffortEnabled           bool   `json:"grok_follow_up_effort_enabled"`
-	GrokFollowUpToolEffort              string `json:"grok_follow_up_tool_effort"`
-	GrokFollowUpSmallEffort             string `json:"grok_follow_up_small_effort"`
-	GrokQualityGuardEnabled             bool   `json:"grok_quality_guard_enabled"`
-	GrokQualityGuardMaxAttempts         int    `json:"grok_quality_guard_max_attempts"`
-	GrokQualityGuardHoldTimeoutSec      int    `json:"grok_quality_guard_hold_timeout_sec"`
-	GrokQualityGuardOnExhausted         string `json:"grok_quality_guard_on_exhausted"`
-	GrokQualityGuardCooldownHours       int    `json:"grok_quality_guard_account_cooldown_hours"`
-	GrokOAuthClientID                   string `json:"grok_oauth_client_id"`
+	// CodexEffectiveCLIVersion 是当前实际用于出站 UA 的版本(内置常量与同步值取大),
+	// 供设置页"设为同步版本"按钮使用——同步值可能过期或为空,内置值才是下限。
+	CodexEffectiveCLIVersion       string `json:"codex_effective_cli_version"`
+	SchedulerMode                  string `json:"scheduler_mode"`
+	AffinityMode                   string `json:"affinity_mode"`
+	SessionAffinitySpread          bool   `json:"session_affinity_spread"`
+	SessionSlotBufferEnabled       bool   `json:"session_slot_buffer_enabled"`
+	SessionSlotBufferSeconds       int    `json:"session_slot_buffer_seconds"`
+	GrokAffinityMode               string `json:"grok_affinity_mode"`
+	GrokProbeEnabled               bool   `json:"grok_probe_enabled"`
+	GrokProbeIntervalMinutes       int    `json:"grok_probe_interval_minutes"`
+	GrokMaxRateLimitRetries        int    `json:"grok_max_rate_limit_retries"`
+	GrokFollowUpEffortEnabled      bool   `json:"grok_follow_up_effort_enabled"`
+	GrokFollowUpToolEffort         string `json:"grok_follow_up_tool_effort"`
+	GrokFollowUpSmallEffort        string `json:"grok_follow_up_small_effort"`
+	GrokQualityGuardEnabled        bool   `json:"grok_quality_guard_enabled"`
+	GrokQualityGuardMaxAttempts    int    `json:"grok_quality_guard_max_attempts"`
+	GrokQualityGuardHoldTimeoutSec int    `json:"grok_quality_guard_hold_timeout_sec"`
+	GrokQualityGuardOnExhausted    string `json:"grok_quality_guard_on_exhausted"`
+	GrokQualityGuardCooldownHours  int    `json:"grok_quality_guard_account_cooldown_hours"`
+	GrokOAuthClientID              string `json:"grok_oauth_client_id"`
 	// GrokOAuthClientIDEnvOverride 为 true 时，环境变量 GROK_OAUTH_CLIENT_ID 正压着上面这个设置，
 	// 前端据此提示「当前以环境变量为准」。GrokOAuthClientIDEffective 是实际生效值。
 	GrokOAuthClientIDEnvOverride bool   `json:"grok_oauth_client_id_env_override"`
@@ -8564,7 +9103,6 @@ type updateSettingsReq struct {
 	AutoActivate5hWindowEnabled         *bool                            `json:"auto_activate_5h_window_enabled"`
 	ProxyPoolEnabled                    *bool                            `json:"proxy_pool_enabled"`
 	FastSchedulerEnabled                *bool                            `json:"fast_scheduler_enabled"`
-	SubscriptionUpgradesEnabled         *bool                            `json:"subscription_upgrades_enabled"`
 	SchedulerEngine                     *string                          `json:"scheduler_engine"`
 	CodexForceWebsocket                 *bool                            `json:"codex_force_websocket"`
 	CodexRequestCompression             *bool                            `json:"codex_request_compression"`
@@ -9346,8 +9884,6 @@ func (h *Handler) GetSettings(c *gin.Context) {
 	continuousRetryPolicy := h.store.GetContinuousRetryPolicy()
 	c.JSON(http.StatusOK, settingsResponse{
 		antigravityOAuthSettingsView:        currentAntigravityOAuthSettingsView(),
-		SubscriptionUpgradesEnabled:         h.subscriptionUpgradesEnabled(),
-		SubscriptionUpgradesEnvDefault:      h.subscriptionUpgradeEnvDefault,
 		SiteName:                            branding.SiteName,
 		SiteLogo:                            branding.SiteLogo,
 		BackgroundImage:                     bgCfg.Image,
@@ -9422,6 +9958,7 @@ func (h *Handler) GetSettings(c *gin.Context) {
 		CodexCLIVersionSyncEnabled:          h.store.CodexCLIVersionSyncEnabled(),
 		CodexCLIVersionSyncIntervalHours:    h.store.CodexCLIVersionSyncIntervalHours(),
 		CodexSyncedCLIVersion:               proxy.CurrentRuntimeSettings().CodexSyncedCLIVersion,
+		CodexEffectiveCLIVersion:            proxy.LatestCodexCLIVersionForHeaders(),
 		SchedulerMode:                       h.store.GetSchedulerMode(),
 		AffinityMode:                        h.store.GetAffinityMode(),
 		SessionAffinitySpread:               h.store.GetSessionAffinitySpread(),
@@ -10424,22 +10961,6 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		log.Printf("设置已更新: antigravity_oauth_clients = %d 个 client, active_key=%q", len(normalized.Clients), normalized.ActiveKey)
 	}
 
-	if req.SubscriptionUpgradesEnabled != nil {
-		// 订阅升级会对账号真实扣款，开关必须落库：写入后数据库值即为权威，
-		// 环境变量不再能把它顶回开启状态。
-		if h.db == nil {
-			writeError(c, http.StatusInternalServerError, "订阅升级开关存储不可用")
-			return
-		}
-		enabled := *req.SubscriptionUpgradesEnabled
-		if saveErr := h.db.SaveSubscriptionUpgradesEnabled(c.Request.Context(), enabled); saveErr != nil {
-			writeError(c, http.StatusInternalServerError, "保存订阅升级开关失败："+saveErr.Error())
-			return
-		}
-		h.setSubscriptionUpgradeEnabled(enabled)
-		log.Printf("设置已更新: subscription_upgrades_enabled = %t", enabled)
-	}
-
 	if req.MaxRetries != nil {
 		v := *req.MaxRetries
 		if v < 0 {
@@ -11162,8 +11683,6 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 
 	c.JSON(http.StatusOK, settingsResponse{
 		antigravityOAuthSettingsView:        currentAntigravityOAuthSettingsView(),
-		SubscriptionUpgradesEnabled:         h.subscriptionUpgradesEnabled(),
-		SubscriptionUpgradesEnvDefault:      h.subscriptionUpgradeEnvDefault,
 		SiteName:                            siteName,
 		SiteLogo:                            siteLogo,
 		BackgroundImage:                     bgCfg.Image,
@@ -11238,6 +11757,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		CodexCLIVersionSyncEnabled:          h.store.CodexCLIVersionSyncEnabled(),
 		CodexCLIVersionSyncIntervalHours:    h.store.CodexCLIVersionSyncIntervalHours(),
 		CodexSyncedCLIVersion:               proxy.CurrentRuntimeSettings().CodexSyncedCLIVersion,
+		CodexEffectiveCLIVersion:            proxy.LatestCodexCLIVersionForHeaders(),
 		SchedulerMode:                       h.store.GetSchedulerMode(),
 		AffinityMode:                        h.store.GetAffinityMode(),
 		SessionAffinitySpread:               h.store.GetSessionAffinitySpread(),
@@ -11393,6 +11913,68 @@ type cpaExportEntry struct {
 	AccessToken           string `json:"access_token"`
 	LastRefresh           string `json:"last_refresh"`
 	RefreshToken          string `json:"refresh_token"`
+	// 代理三件套只在 include_proxy=1 时写出：代理 URL 常带明文用户名密码。
+	// ProxyEnabled 用指针区分"文件没带这个字段"（老文件，按启用处理）与
+	// "源端显式禁用"，bool 的零值会被 omitempty 一起吞掉。
+	ProxyURL     string `json:"proxy_url,omitempty"`
+	ProxyLabel   string `json:"proxy_label,omitempty"`
+	ProxyEnabled *bool  `json:"proxy_enabled,omitempty"`
+}
+
+// exportProxyResolver 决定导出条目是否携带账号绑定的代理。零值表示不携带——
+// 导出代理等于导出代理凭据，必须由调用方显式打开。
+type exportProxyResolver struct {
+	include bool
+	byURL   map[string]*database.ProxyRow
+}
+
+// newExportProxyResolver 在 include 为真时读一次代理表，用来给导出条目补上
+// label / enabled。账号绑的自定义代理（不在代理表里）只带 URL。
+func (h *Handler) newExportProxyResolver(ctx context.Context, include bool) exportProxyResolver {
+	if !include {
+		return exportProxyResolver{}
+	}
+	resolver := exportProxyResolver{include: true, byURL: make(map[string]*database.ProxyRow)}
+	proxies, err := h.db.ListProxies(ctx)
+	if err != nil {
+		// 代理表读失败不该让整次导出失败：URL 在账号行上，label/enabled 只是附注。
+		log.Printf("导出账号: 读取代理表失败，本次仅导出代理 URL: %v", err)
+		return resolver
+	}
+	for _, proxy := range proxies {
+		if proxy == nil {
+			continue
+		}
+		resolver.byURL[strings.TrimSpace(proxy.URL)] = proxy
+	}
+	return resolver
+}
+
+// resolve 返回导出条目该写入的代理 URL / label / 启用状态。
+func (r exportProxyResolver) resolve(rawURL string) (string, string, *bool) {
+	if !r.include {
+		return "", "", nil
+	}
+	proxyURL := strings.TrimSpace(rawURL)
+	if proxyURL == "" {
+		return "", "", nil
+	}
+	row := r.byURL[proxyURL]
+	if row == nil {
+		return proxyURL, "", nil
+	}
+	enabled := row.Enabled
+	return proxyURL, row.Label, &enabled
+}
+
+// exportIncludeProxy 解析 include_proxy 查询参数；未显式传入时取渠道默认值。
+// 用 Query().Has 做存在性判断而不是空串比较：include_proxy=0 必须能压过
+// 默认开启的渠道（Antigravity）。
+func exportIncludeProxy(c *gin.Context, defaultValue bool) bool {
+	if !c.Request.URL.Query().Has("include_proxy") {
+		return defaultValue
+	}
+	return parseBoolForm(c.Query("include_proxy"))
 }
 
 type accountAuthJSONTokens struct {
@@ -11472,7 +12054,8 @@ func (h *Handler) GetAccountAuthJSON(c *gin.Context) {
 }
 
 // accountRowToCPAExportEntry 将数据库账号行转为 CPA 导出条目；无凭证时返回 false。
-func accountRowToCPAExportEntry(row *database.AccountRow) (cpaExportEntry, bool) {
+// proxies 决定是否连同账号绑定的代理一起导出（零值 = 不导出）。
+func accountRowToCPAExportEntry(row *database.AccountRow, proxies exportProxyResolver) (cpaExportEntry, bool) {
 	if row == nil {
 		return cpaExportEntry{}, false
 	}
@@ -11488,6 +12071,7 @@ func accountRowToCPAExportEntry(row *database.AccountRow) (cpaExportEntry, bool)
 	if accountID == "" {
 		accountID = row.GetCredential("account_id")
 	}
+	proxyURL, proxyLabel, proxyEnabled := proxies.resolve(row.ProxyURL)
 	return cpaExportEntry{
 		Type:                  "codex",
 		Email:                 row.GetCredential("email"),
@@ -11504,6 +12088,9 @@ func accountRowToCPAExportEntry(row *database.AccountRow) (cpaExportEntry, bool)
 		AccessToken:           at,
 		LastRefresh:           row.UpdatedAt.Format(time.RFC3339),
 		RefreshToken:          rt,
+		ProxyURL:              proxyURL,
+		ProxyLabel:            proxyLabel,
+		ProxyEnabled:          proxyEnabled,
 	}, true
 }
 
@@ -11555,6 +12142,9 @@ func (h *Handler) ExportAccounts(c *gin.Context) {
 		return
 	}
 
+	// 远程迁移同样默认不带代理：目标机未必连得上源机的代理网段，静默继承会让
+	// 整批账号绑上不可达出口。需要时由调用方显式传 include_proxy=1。
+	proxies := h.newExportProxyResolver(ctx, exportIncludeProxy(c, false))
 	idSet := parseExportIDSet(idsParam)
 
 	// 构建运行时状态映射（用于健康过滤）
@@ -11576,13 +12166,14 @@ func (h *Handler) ExportAccounts(c *gin.Context) {
 				continue
 			}
 		}
-		entry, ok := accountRowToExportEntry(row)
+		entry, ok := accountRowToExportEntry(row, proxies)
 		if !ok {
 			continue
 		}
 		entries = append(entries, entry)
 	}
 
+	writeSecretResponseHeaders(c)
 	c.JSON(http.StatusOK, entries)
 }
 
@@ -11599,18 +12190,20 @@ func (h *Handler) ExportRecycleBinAccounts(c *gin.Context) {
 		return
 	}
 
+	proxies := h.newExportProxyResolver(ctx, exportIncludeProxy(c, false))
 	idSet := parseExportIDSet(c.Query("ids"))
 	entries := make([]any, 0, len(rows))
 	for _, row := range rows {
 		if idSet != nil && !idSet[row.ID] {
 			continue
 		}
-		entry, ok := accountRowToExportEntry(row)
+		entry, ok := accountRowToExportEntry(row, proxies)
 		if !ok {
 			continue
 		}
 		entries = append(entries, entry)
 	}
+	writeSecretResponseHeaders(c)
 	c.JSON(http.StatusOK, entries)
 }
 
@@ -11710,7 +12303,7 @@ func (h *Handler) MigrateAccounts(c *gin.Context) {
 	}
 
 	log.Printf("远程迁移: 从 %s 拉取到 %d 个账号，开始导入", remoteURL, len(tokens))
-	h.importAccountsCommon(c, tokens, "", false)
+	h.importAccountsCommon(c, tokens, importSettings{})
 }
 
 // ==================== Models ====================
@@ -11720,6 +12313,11 @@ func (h *Handler) ListModels(c *gin.Context) {
 	catalog, _ := proxy.ListModelCatalog(c.Request.Context(), h.db)
 	catalog.GrokModels = h.grokChannelModels()
 	catalog.AntigravityModels = h.antigravityChannelModels()
+	// The request-facing catalog must not advertise models contributed only by
+	// disabled/banned accounts or models currently marked credits_required.
+	// Keep claudeChannelModels for pricing/history, where those entries remain
+	// useful to operators.
+	catalog.ClaudeModels = h.claudeAvailableChannelModels()
 	c.JSON(http.StatusOK, catalog)
 }
 

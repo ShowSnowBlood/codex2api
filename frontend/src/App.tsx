@@ -6,6 +6,7 @@ import RouteErrorBoundary from './components/RouteErrorBoundary'
 import StateShell from './components/StateShell'
 import { ToastProvider } from './components/ToastProvider'
 import { BrandingProvider } from './branding'
+import { VisibleChannelsProvider } from './visibleChannels'
 import { ThemeProvider } from './hooks/useTheme'
 import Dashboard from './pages/Dashboard'
 
@@ -55,12 +56,14 @@ export default function App() {
 function AdminApp() {
   return (
     <AuthGate>
+      <VisibleChannelsProvider>
       <Layout>
         <Routes>
           <Route path="/" element={<Dashboard />} />
           <Route path="/accounts" element={<Accounts />} />
           <Route path="/accounts/grok" element={<Accounts />} />
           <Route path="/accounts/antigravity" element={<Accounts />} />
+          <Route path="/accounts/claude" element={<Accounts />} />
           <Route path="/accounts/invite" element={<Accounts />} />
           <Route path="/api-keys" element={<APIKeys />} />
           <Route path="/proxies" element={<Proxies />} />
@@ -84,6 +87,7 @@ function AdminApp() {
           <Route path="/api-reference" element={<Navigate to="/docs#model-api" replace />} />
         </Routes>
       </Layout>
+      </VisibleChannelsProvider>
     </AuthGate>
   )
 }

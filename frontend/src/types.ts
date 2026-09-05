@@ -1,6 +1,79 @@
 export type ToastType = 'success' | 'error' | 'warning' | 'info'
 export type ISODateString = string
-export type UpstreamChannel = 'codex' | 'grok' | 'antigravity'
+export type UpstreamChannel = 'codex' | 'grok' | 'antigravity' | 'claude'
+
+// 管理台可见渠道设置（GET/PUT /settings/visible-channels）
+export interface VisibleChannelsSettings {
+  channels: UpstreamChannel[]
+  all: UpstreamChannel[]
+  fallback: UpstreamChannel
+}
+
+/** Claude Code OAuth：第一步返回授权 URL 与 state。 */
+export interface ClaudeAuthURLResponse {
+  auth_url: string
+  state: string
+}
+
+/** Claude Code OAuth：第二步用 state+code 换取 token 并入库。 */
+export interface ClaudeExchangeCodeRequest {
+  state: string
+  code: string
+  name?: string
+  proxy_url?: string
+  use_proxy_pool?: boolean
+  timezone?: string
+}
+
+/** Claude Code：直接导入 cmd/claude_login 产出的 token JSON。 */
+export interface ClaudeImportTokenRequest {
+  access_token: string
+  refresh_token: string
+  email?: string
+  account_id?: string
+  expires_at?: string
+  name?: string
+  proxy_url?: string
+  use_proxy_pool?: boolean
+  timezone?: string
+}
+
+/** Versioned, provider-scoped Claude OAuth export. Secret-bearing fields are
+ * only returned by the administrator-only Claude export endpoint. */
+export interface ClaudeCredentialExportEntry extends ClaudeImportTokenRequest {
+  type: 'claude'
+  version: number
+  auth_kind: 'oauth'
+  plan_type?: string
+  models?: string[]
+  claude_fingerprint_mode?: 'preserve' | 'force' | ''
+  claude_user_agent?: string
+  fingerprint_headers?: Record<string, string>
+  tags?: string[]
+  group_refs?: Array<{ name: string; channel: 'claude' }>
+  enabled?: boolean
+}
+
+export interface ClaudeImportBundleItem {
+  id?: number
+  email?: string
+  ok: boolean
+  error?: string
+  warnings?: string[]
+}
+
+export interface ClaudeImportBundleResponse {
+  total: number
+  imported: number
+  failed: number
+  items: ClaudeImportBundleItem[]
+}
+
+export interface ClaudeAddAccountResponse {
+  message: string
+  id: number
+  email?: string
+}
 
 export interface ToastState {
   msg: string
@@ -41,6 +114,16 @@ export interface AccountUsageWindow {
   model_counts?: Record<string, number>
   model_success_counts?: Record<string, number>
   model_avg_first_token_ms?: Record<string, number>
+}
+
+/** Claude OAuth zero-spend quota bucket; model-scoped buckets include Fable. */
+export interface ClaudeUsageWindow {
+  name: string
+  label?: string
+  utilization: number
+  reset_at?: ISODateString
+  model_scoped?: boolean
+  model_family?: string
 }
 
 export interface GrokProductUsage {
@@ -108,9 +191,12 @@ export interface AccountRow {
   openai_responses_api?: boolean
   grok_api?: boolean
   antigravity_api?: boolean
+  claude_api?: boolean
   antigravity_auth_kind?: 'oauth' | 'api_key' | string
   agent_identity?: boolean
   grok_auth_kind?: string
+  /** Safe, allowlisted User-Agent observed/generated for Claude upstream calls. */
+  claude_user_agent?: string
   grok_plan?: GrokPlanInfo
   grok_billing?: GrokBillingDetail
   // 上游逐请求返回的配额余量(x-ratelimit-* 头),运行时快照
@@ -131,6 +217,19 @@ export interface AccountRow {
   model_mapping?: string
   codex_client_metadata_mode?: CodexClientMetadataMode
   codex_fingerprint_mode?: CodexFingerprintMode
+  claude_fingerprint_mode?: 'preserve' | 'force' | ''
+  claude_client_platform?: 'any' | 'claude_code_cli_only'
+  claude_version_policy?: 'passthrough' | 'fixed' | 'minimum'
+  claude_client_version?: string
+  claude_client_platform_override?: 'any' | 'claude_code_cli_only' | ''
+  claude_version_policy_override?: 'passthrough' | 'fixed' | 'minimum' | ''
+  claude_client_version_override?: string
+  claude_usage_probe_at?: ISODateString
+  claude_usage_probe_error?: string
+  claude_usage_windows?: ClaudeUsageWindow[]
+  /** True once the OAuth usage probe has run for this row (even with no windows). */
+  claude_usage_windows_probed?: boolean
+  timezone?: string
   custom_headers?: Record<string, string> | null
   health_tier?: string
   scheduler_score?: number
@@ -472,6 +571,21 @@ export interface InviteResult {
 export interface InviteResponse {
   ok: boolean
   result: InviteResult
+  // recorded_emails 是本次成功写入邀请记录的邮箱；失败响应中可能缺失。
+  recorded_emails?: string[]
+}
+
+// InviteRecipientRecord 是一个已被邀请的收件人。后端按 trim + lower(email)
+// 做唯一约束；前端保留原始 email 仅用于展示，其余字段用于辅助辨认来源与时间。
+export interface InviteRecipientRecord {
+  email: string
+  state: string
+  sender_account_id?: number
+  invited_at?: ISODateString
+}
+
+export interface InviteRecipientsCheckResponse {
+  recipients: InviteRecipientRecord[]
 }
 
 // InviteGrant 是一条奖励条目（邀请人 / 受邀人各一条）。
@@ -518,9 +632,18 @@ export interface InviteEligibility {
   upstream_raw?: string
 }
 
+// InviteCacheMeta 说明这份结果是现拉的还是缓存的，以及取回的时刻。
+// source=upstream 表示刚打过上游；runtime/snapshot 分别来自运行态缓存与数据库快照。
+export interface InviteCacheMeta {
+  source: 'upstream' | 'runtime' | 'snapshot'
+  observed_at?: string
+  expires_at?: string
+}
+
 export interface InviteEligibilityResponse {
   ok: boolean
   result: InviteEligibility
+  cache?: InviteCacheMeta
 }
 
 // InviteTrackingItem 是一条已发邀请记录。
@@ -551,6 +674,53 @@ export interface InviteTracking {
 export interface InviteTrackingResponse {
   ok: boolean
   result: InviteTracking
+  cache?: InviteCacheMeta
+}
+
+// InviteGuideAccountPlan 是导入引导里单个账号的邀请收益评估。
+// state 语义：pending=还没探测出结果，eligible=有资格且还有奖励次数，
+// exhausted=有资格但本月奖励次数已用尽（发了也拿不到积分），ineligible=上游判定无资格。
+export type InviteGuideState = 'pending' | 'eligible' | 'exhausted' | 'ineligible'
+
+export interface InviteGuideAccountPlan {
+  id: number
+  email?: string
+  plan_type?: string
+  state: InviteGuideState
+  // remaining_* 缺失表示上游没给这个字段，与「明确为 0」不同。
+  remaining_send_capacity?: number
+  remaining_reward_capacity?: number
+  // grant_amount 是邀请人单次能拿到的额度，不含受邀人那一份。
+  grant_amount?: number
+  // 本月发送用量，来自资格接口的 time_frame_rules。与下面的 invites_* 不是同一个
+  // 窗口：这是「月」，那是邀请记录的 90 天。
+  monthly_sent?: number
+  monthly_send_total?: number
+  // 近 90 天的实际邀请记录。字段缺失表示「没有跟踪数据」，与「确实是 0」不同——
+  // 导入探测只抓资格不抓记录，多数账号本来就没有这部分数据。
+  invites_sent?: number
+  invites_accepted?: number
+  invites_pending?: number
+  potential_credits: number
+  offer_id?: string
+  title?: string
+  ineligible_reason?: string
+  suggested_invites: number
+  observed_at?: string
+}
+
+export interface InviteGuidePlan {
+  enabled: boolean
+  total: number
+  probed: number
+  pending: number
+  unprobed: number
+  eligible: number
+  probe_cap: number
+  total_reward_slots: number
+  total_potential_credits: number
+  email_budget: number
+  accounts: InviteGuideAccountPlan[]
 }
 
 export interface RecycleBinAccountRow {
@@ -561,6 +731,7 @@ export interface RecycleBinAccountRow {
   at_only?: boolean
   access_token_type?: string
   openai_responses_api?: boolean
+  claude_api?: boolean
   base_url?: string
   models?: string[]
   created_at: ISODateString
@@ -825,6 +996,8 @@ export interface UpdateAntigravityAccountRequest {
 export interface AntigravityImportRequest {
   files: string[]
   proxy_url?: string
+  /** 把文件内携带的代理注册进代理池（该渠道一直会采用文件内代理，开关只控制是否入表）。 */
+  import_proxy?: boolean
   group_ids?: number[]
 }
 
@@ -848,6 +1021,10 @@ export interface AntigravityImportResponse {
   group_ids?: number[]
   warning?: string
   items: AntigravityImportItem[]
+  /** 以下三项仅在 import_proxy=true 时返回。 */
+  proxies_imported?: number
+  proxies_skipped?: number
+  proxy_warning?: string
 }
 
 export interface AntigravityCreateResponse extends MessageResponse {
@@ -1081,6 +1258,9 @@ export interface GrokSSOImportItem {
   id?: number
   ok: boolean
   error?: string
+  // 命中既有凭据身份时后端合并凭据而非新建：updated=已更新，revived=回收站账号已复活。
+  updated?: boolean
+  revived?: boolean
 }
 
 export interface GrokSSOImportResponse {
@@ -1096,6 +1276,8 @@ export interface GrokBatchImportRequest {
   base_url?: string
   models?: string[]
   proxy_url?: string
+  /** 采用文件内携带的代理，并把它们注册进代理池。 */
+  import_proxy?: boolean
   /** 添加/导入时直接绑定的账号分组；命中已存在账号时不改其分组。 */
   group_ids?: number[]
 }
@@ -1106,6 +1288,10 @@ export interface GrokBatchImportResponse {
   imported: number
   failed: number
   items: GrokSSOImportItem[]
+  /** 以下三项仅在 import_proxy=true 时返回。 */
+  proxies_imported?: number
+  proxies_skipped?: number
+  proxy_warning?: string
 }
 
 export interface UpdateAccountSchedulerRequest {
@@ -1125,6 +1311,11 @@ export interface UpdateAccountSchedulerRequest {
   scheduler_priority?: number | null
   custom_headers?: Record<string, string> | null
   codex_fingerprint_mode?: CodexFingerprintMode | null
+  claude_fingerprint_mode?: 'preserve' | 'force' | '' | null
+  claude_client_platform?: 'any' | 'claude_code_cli_only' | null
+  claude_version_policy?: 'passthrough' | 'fixed' | 'minimum' | null
+  claude_client_version?: string | null
+  timezone?: string | null
 }
 
 export interface BatchUpdateAccountsRequest extends UpdateAccountSchedulerRequest {
@@ -1644,8 +1835,6 @@ export interface SystemSettings {
   auto_activate_5h_window_enabled: boolean
   proxy_pool_enabled: boolean
   fast_scheduler_enabled: boolean
-  subscription_upgrades_enabled: boolean
-  subscription_upgrades_env_default: boolean
   scheduler_engine: 'legacy' | 'shadow' | 'indexed'
   codex_force_websocket: boolean
   codex_request_compression: boolean
@@ -1772,6 +1961,7 @@ export interface SystemSettings {
   codex_cli_version_sync_enabled: boolean
   codex_cli_version_sync_interval_hours: number
   codex_synced_cli_version?: string
+  codex_effective_cli_version?: string
   codex_user_agent_config: string
   usage_log_mode: 'full' | 'errors' | 'off' | string
   usage_log_batch_size: number
@@ -2672,10 +2862,30 @@ export interface ModelsResponse {
   antigravity_models?: string[]
   // Grok 渠道账号声明模型的并集;渠道选 grok 时模型下拉用这份
   grok_models?: string[]
+  // Claude 渠道账号声明模型的并集;渠道选 claude 时模型下拉用这份
+  claude_models?: string[]
   items?: ModelInfo[]
   last_synced_at?: string
   source_url: string
   warning?: string
+}
+
+export interface ChannelModelRefreshResult {
+  channel: 'codex' | 'claude' | 'grok' | 'antigravity' | string
+  groups?: number
+  refreshed: number
+  failed: number
+  added: string[]
+  error?: string
+}
+
+export interface RefreshAllModelsResponse {
+  type: 'complete'
+  message: string
+  channels: ChannelModelRefreshResult[]
+  added: string[]
+  model_count: number
+  duration_ms: number
 }
 
 export interface ModelSyncResponse {
@@ -2683,6 +2893,7 @@ export interface ModelSyncResponse {
   updated: number
   unchanged: number
   skipped: string[]
+  removed?: string[]
   models: string[]
   items: ModelInfo[]
   last_synced_at: string
@@ -2698,6 +2909,13 @@ export interface CPAExportEntry {
   access_token: string
   last_refresh: string
   refresh_token: string
+  /**
+   * 代理三件套只在导出时勾选「包含代理配置」才出现。proxy_enabled 用可选布尔
+   * 区分「文件没带这个字段」（老文件，按启用处理）与「源端显式禁用」。
+   */
+  proxy_url?: string
+  proxy_label?: string
+  proxy_enabled?: boolean
 }
 
 export interface UsageStats {
@@ -2881,6 +3099,8 @@ export interface UsageLog {
   has_compaction_history: boolean
   via_websocket?: boolean
   cached_tokens: number
+  cache_write_5m_tokens: number
+  cache_write_1h_tokens: number
   service_tier: string
   requested_service_tier: string
   actual_service_tier: string
@@ -2902,10 +3122,14 @@ export interface UsageLog {
   input_cost: number
   output_cost: number
   cache_read_cost: number
+  cache_write_5m_cost: number
+  cache_write_1h_cost: number
   total_cost: number
   input_price_per_mtoken: number
   output_price_per_mtoken: number
   cache_read_price_per_mtoken: number
+  cache_write_5m_price_per_mtoken: number
+  cache_write_1h_price_per_mtoken: number
   rate_multiplier: number
   long_context?: boolean
   long_context_threshold?: number
@@ -2961,6 +3185,8 @@ export interface ModelPricingOverride {
   source?: string
   input?: number
   cached_input?: number
+  cache_write_5m?: number
+  cache_write_1h?: number
   output?: number
   input_priority?: number
   cached_input_priority?: number
@@ -2979,6 +3205,7 @@ export interface OfficialPricingSyncConfig {
 	interval_minutes: number
 	include_openai: boolean
 	include_grok: boolean
+	include_claude: boolean
 	last_attempt_at?: string
 	last_success_at?: string
 	last_error?: string
@@ -3464,4 +3691,29 @@ export interface ObservedInstructionsSample {
 
 export interface ObservedInstructionsResponse {
   samples: ObservedInstructionsSample[]
+}
+
+// ClaudeGlobalConfig 是系统设置里的 ClaudeCode 全局配置(全体 Claude 账号默认遵守)。
+export interface ClaudeGlobalConfig {
+  fingerprint_mode: 'preserve' | 'force' | ''
+  client_platform: 'any' | 'claude_code_cli_only'
+  version_policy: 'passthrough' | 'fixed' | 'minimum'
+  client_version: string
+  default_timezone: string
+  session_window_limit: number
+  cli_version_sync_enabled: boolean
+  cli_version_sync_interval_hours: number
+  first_token_timeout_seconds: number
+  stream_keepalive_enabled: boolean
+  synced_cli_version?: string
+  builtin_cli_version?: string
+  effective_cli_version?: string
+  allow_service_tier: boolean
+  allow_inference_geo: boolean
+  allow_speed: boolean
+  allow_safety_identifier: boolean
+  allowed_beta_headers: string[]
+  max_output_tokens: number
+  max_tool_count: number
+  max_tool_schema_bytes: number
 }
