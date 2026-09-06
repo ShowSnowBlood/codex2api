@@ -1180,6 +1180,7 @@ func noAvailableAnthropicAccountMessage(model string) string {
 
 // NewHandler 创建处理器
 func NewHandler(store *auth.Store, db *database.DB, cfg *config.Config, deviceCfg *DeviceProfileConfig) *Handler {
+	restoreModelCapabilities(store, db)
 	handler := &Handler{
 		store:      store,
 		configKeys: make(map[string]bool), // 不再使用硬编码，但保留结构以向后兼容逻辑
@@ -1449,6 +1450,7 @@ func (h *Handler) logUsageForRequest(c *gin.Context, input *database.UsageLogInp
 	populateClientIPFromRequest(c, input)
 	populateUserAgentMetaFromRequest(c, input)
 	populateWsAcquireFromRequest(c, input)
+	populateUpstreamTrace(c, input)
 	populateCompactUsageMetaFromRequest(c, input)
 	markCyberPolicyUsageKind(input)
 	h.logUsage(input)
@@ -1489,6 +1491,7 @@ func (h *Handler) logContinueThinkingRounds(c *gin.Context, res continueFoldResu
 			logInput.ErrorMessage = usageLogFailureMessage(statusCode, round.ErrMessage)
 			logInput.UpstreamErrorKind = "continue_thinking_error"
 		}
+		round.Trace.apply(logInput)
 		if round.Usage != nil {
 			logInput.PromptTokens = round.Usage.PromptTokens
 			logInput.CompletionTokens = round.Usage.CompletionTokens
@@ -2464,7 +2467,7 @@ func responseFailedStatusCodeWithEvidence(payload []byte) (int, bool) {
 		return http.StatusPaymentRequired, true
 	case strings.Contains(codeOrType, "forbidden") || strings.Contains(codeOrType, "permission"):
 		return http.StatusForbidden, true
-	case strings.Contains(codeOrType, "previous_response_not_found"):
+	case strings.Contains(codeOrType, "previous_response_not_found") || isPreviousResponseNotFoundBody(payload):
 		return http.StatusBadRequest, true
 	// 确定性客户端错误：输入超上下文窗口/字段超长/模型不存在等，换号重试
 	// 也必然失败。归为 400，避免落入 default 500 触发透明重试并惩罚账号
@@ -2796,29 +2799,37 @@ func restoreMissingResponseOutputs(responseJSON []byte, outputItems []json.RawMe
 	if len(responseJSON) == 0 || len(outputItems) == 0 {
 		return responseJSON
 	}
-	var response map[string]any
-	if err := json.Unmarshal(responseJSON, &response); err != nil {
+	terminalOutput := gjson.GetBytes(responseJSON, "output")
+	terminalCount := int64(-1)
+	if terminalOutput.IsArray() {
+		terminalCount = terminalOutput.Get("#").Int()
+	}
+	if terminalCount >= int64(len(outputItems)) {
 		return responseJSON
 	}
-	outputs := make([]any, 0, len(outputItems))
+	outputs := make([]json.RawMessage, 0, len(outputItems))
 	for _, rawItem := range outputItems {
 		if len(rawItem) == 0 || !gjson.ValidBytes(rawItem) {
 			continue
 		}
-		var decoded any
-		if err := json.Unmarshal(rawItem, &decoded); err != nil {
-			continue
-		}
-		outputs = append(outputs, decoded)
+		outputs = append(outputs, rawItem)
 	}
 	if len(outputs) == 0 {
 		return responseJSON
 	}
-	if terminalOutputs, ok := response["output"].([]any); ok && len(terminalOutputs) >= len(outputs) {
+	if terminalCount >= int64(len(outputs)) {
 		return responseJSON
 	}
-	response["output"] = outputs
-	restored, err := json.Marshal(response)
+	if firstNonSpace(responseJSON) != '{' || !gjson.ValidBytes(responseJSON) {
+		return responseJSON
+	}
+	encoded, err := json.Marshal(outputs)
+	if err != nil {
+		return responseJSON
+	}
+	// Patch only output. Large usage/attribution trees stay opaque, preserving
+	// unknown fields and exact JSON numbers while avoiding a full map round trip.
+	restored, err := sjson.SetRawBytes(responseJSON, "output", encoded)
 	if err != nil {
 		return responseJSON
 	}
@@ -2995,6 +3006,7 @@ func (h *Handler) authMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		attachUserAgentAudit(c)
 		attachWsAcquireAudit(c)
+		attachUpstreamTrace(c, h.store)
 		// 如果没有配置任何密钥
 		if !h.hasAnyKeys() {
 			if allowAnonymous {
@@ -3013,30 +3025,7 @@ func (h *Handler) authMiddleware() gin.HandlerFunc {
 			return
 		}
 
-		authHeader := c.GetHeader("Authorization")
-		// OpenAI-compatible WebSocket clients may carry the API key in the
-		// standard subprotocol list instead of an Authorization header:
-		//   Sec-WebSocket-Protocol: realtime, openai-insecure-api-key.<key>
-		// Only honor it on an actual WebSocket upgrade so an ordinary HTTP
-		// request cannot smuggle authentication through an unrelated header.
-		if authHeader == "" && isResponsesWebSocketUpgradeRequest(c.Request) {
-			if key := apiKeyFromWebSocketSubprotocol(c.GetHeader("Sec-WebSocket-Protocol")); key != "" {
-				authHeader = "Bearer " + key
-			}
-		}
-		// 兼容 Anthropic 客户端的多种认证方式:
-		// - x-api-key: Anthropic SDK 默认方式
-		// - ANTHROPIC_AUTH_TOKEN: Claude Code 通过此环境变量设置，
-		//   实际发送为 Authorization: Bearer <token>（已被上面覆盖）
-		//   或 anthropic-auth-token 自定义 header
-		if authHeader == "" {
-			for _, h := range []string{"x-api-key", "anthropic-auth-token"} {
-				if v := strings.TrimSpace(c.GetHeader(h)); v != "" {
-					authHeader = "Bearer " + v
-					break
-				}
-			}
-		}
+		authHeader := downstreamAuthorizationHeader(c.Request)
 		if authHeader == "" {
 			// Use standardized error format from api package
 			api.SendError(c, api.ErrMissingAPIKey)
@@ -3090,6 +3079,7 @@ func (h *Handler) authMiddleware() gin.HandlerFunc {
 		c.Set(contextAPIKeyName, strings.TrimSpace(apiKeyRow.Name))
 		c.Set(contextAPIKeyMasked, security.MaskAPIKey(apiKeyRow.Key))
 		c.Set(contextAPIKeyRow, apiKeyRow)
+		h.attachAPIKeyModelRequestQuota(c, false)
 		c.Set("apiKey", key)
 		if h.enforceRequiredNewAPIIdentityAtIngress(c) {
 			c.Abort()
@@ -3295,6 +3285,9 @@ func isRetryableRequestError(err error) bool {
 }
 
 func isRetryableRequestErrorForContext(ctx context.Context, err error, policies ...database.ContinuousRetryPolicy) bool {
+	if apiKeyModelRequestError(err) != nil {
+		return false
+	}
 	if ctx != nil && ctx.Err() != nil {
 		return false
 	}
@@ -3657,13 +3650,49 @@ func (h *Handler) Responses(c *gin.Context) {
 	upstreamChannel := requestUpstreamChannel(c)
 	var requestModel, mappedModel string
 	var mappingApplied bool
-	if upstreamChannel == database.UpstreamChannelAntigravity {
+	nativeAntigravityModel := false
+	if upstreamChannel == database.UpstreamChannelAuto {
+		if logical, known := antigravityLogicalCompatibilityModel(gjson.GetBytes(rawBody, "model").String()); known {
+			for _, account := range h.store.Accounts() {
+				if !account.IsAntigravityAPI() || !account.AntigravityDispatchEnabled() {
+					continue
+				}
+				for _, variant := range logical.variants {
+					if antigravityAccountSupportsPublicModel(account, logical.id+"-"+variant.level) {
+						nativeAntigravityModel = true
+					}
+				}
+			}
+		}
+	}
+	if upstreamChannel == database.UpstreamChannelAntigravity || nativeAntigravityModel {
 		// Antigravity is a native, fixed public surface. Do not let global Codex
 		// aliases or synthesized reasoning aliases rewrite an Antigravity-only
 		// request before validation; the adapter performs the sole public->wire
 		// translation after an account proves it owns the required backing model.
 		requestModel = strings.TrimSpace(gjson.GetBytes(rawBody, "model").String())
 		mappedModel = requestModel
+		if logical, known := antigravityLogicalCompatibilityModel(requestModel); known {
+			effort := strings.ToLower(strings.TrimSpace(gjson.GetBytes(rawBody, "reasoning.effort").String()))
+			if effort == "" {
+				effort = "low"
+			}
+			allowedEfforts := make([]string, 0, len(logical.variants))
+			validEffort := false
+			for _, option := range logical.variants {
+				allowedEfforts = append(allowedEfforts, option.level)
+				validEffort = validEffort || effort == option.level
+			}
+			if !validEffort {
+				api.SendError(c, api.NewAPIError(api.ErrCodeInvalidParameter, "Model "+logical.id+" supports reasoning.effort: "+strings.Join(allowedEfforts, ", "), api.ErrorTypeInvalidRequest))
+				return
+			}
+			variant, ok := antigravityVariantForDefinition(logical, map[string]any{"effort": effort})
+			if ok {
+				mappedModel = logical.id + "-" + variant.level
+				rawBody, _ = sjson.SetBytes(rawBody, "model", mappedModel)
+			}
+		}
 	} else if nativeRemoteCompactionV2 {
 		rawBody, requestModel, mappedModel, mappingApplied = h.applyConfiguredCompactModelMappingToBody(rawBody, supportedModels)
 	} else {
@@ -3681,7 +3710,7 @@ func (h *Handler) Responses(c *gin.Context) {
 	case database.UpstreamChannelAntigravity:
 		// Antigravity 专用 Key 公开稳定的逻辑模型，同时继续接受旧的固定
 		// effort 别名；raw backing 与 account model_mapping 不是下游模型名。
-		rules["model"] = append(rules["model"], api.ModelValidator(antigravityAcceptedModelIDs()))
+		rules["model"] = append(rules["model"], api.ModelValidator(h.antigravityAcceptedModels()))
 	default:
 		rules["model"] = append(rules["model"], h.modelValidator(supportedModels))
 	}
@@ -4022,6 +4051,12 @@ func (h *Handler) Responses(c *gin.Context) {
 			durationMs := int(time.Since(start).Milliseconds())
 
 			if reqErr != nil {
+				if apiKeyModelRequestError(reqErr) != nil {
+					stopTTFTGuard()
+					h.store.Release(account)
+					sendAPIKeyModelRequestQuotaError(c, reqErr)
+					return
+				}
 				timedOut := ttftTimedOut()
 				stopTTFTGuard()
 				if timedOut {
@@ -4730,6 +4765,7 @@ func (h *Handler) Responses(c *gin.Context) {
 			lastUpstreamCancel()
 		}
 		upstreamCtx, upstreamCancel := newDrainableUpstreamContext(c.Request.Context(), upstreamDrainTimeout)
+		upstreamCtx = context.WithValue(upstreamCtx, encryptedContentSessionKey{}, sessionIdentity.affinityID)
 		// 身份按 attempt 附加实际选中账号维度：account_* 门随重试换号重新匹配（issue #410）。
 		attemptIdentity := ruleIdentity.WithSelectedAccount(account, h.store)
 		upstreamCtx = WithPayloadRuleIdentity(upstreamCtx, attemptIdentity)
@@ -4752,6 +4788,12 @@ func (h *Handler) Responses(c *gin.Context) {
 		durationMs := int(time.Since(start).Milliseconds())
 
 		if reqErr != nil {
+			if apiKeyModelRequestError(reqErr) != nil {
+				ttftGuard.Stop()
+				h.store.Release(account)
+				sendAPIKeyModelRequestQuotaError(c, reqErr)
+				return
+			}
 			timedOut := ttftGuard.TimedOut()
 			ttftGuard.Stop()
 			if timedOut {
@@ -5164,9 +5206,10 @@ func (h *Handler) Responses(c *gin.Context) {
 			// 默认（未启用自动续想）路径也可能在 xhigh/max 的长推理阶段数十秒
 			// 没有可转发帧。定期写标准 SSE 注释，避免本机反代/Tailscale
 			// 把健康长流误判为空闲连接。自动续想路径已有自己的隐藏轮保活，
-			// 不重复启动第二个 ticker。
+			// 缓冲式持续重试下 streamWriter 写的是私有缓冲、真实心跳由 request
+			// 级 keepalive 负责，两种情况都不重复启动第二个 ticker。
 			stopDownstreamKeepalive := func() {}
-			if !contEnabled {
+			if !contEnabled && !continuousRetryBuffersAttempts(continuousRetryPolicy) {
 				stopDownstreamKeepalive = startDownstreamSSEKeepalive(c.Request.Context(), downstreamSSEKeepaliveInterval, func() bool {
 					downstreamMu.Lock()
 					defer downstreamMu.Unlock()
@@ -5194,6 +5237,7 @@ func (h *Handler) Responses(c *gin.Context) {
 				requestKeepaliveOwnsWrites := continuousRetryBuffersAttempts(continuousRetryPolicy) &&
 					continuousRetryKeepaliveActive(c.Request.Context()) && continuousRetryKeepaliveInterval > 0
 				fold := &continueFold{
+					trace:     func() upstreamTraceSnapshot { return snapshotUpstreamTrace(c.Request.Context()) },
 					baseBody:  upstreamBody,
 					maxRounds: contMaxRounds,
 					forward:   forward,
@@ -5873,6 +5917,11 @@ func (h *Handler) ResponsesCompact(c *gin.Context) {
 			durationMs := int(time.Since(start).Milliseconds())
 
 			if reqErr != nil {
+				if apiKeyModelRequestError(reqErr) != nil {
+					h.store.Release(account)
+					sendAPIKeyModelRequestQuotaError(c, reqErr)
+					return
+				}
 				retryable := isRetryableRequestErrorForContext(c.Request.Context(), reqErr, continuousRetryPolicy)
 				if kind := classifyTransportFailure(reqErr); retryable && shouldPenalizeTransportKind(kind) {
 					h.store.ReportRequestFailure(account, kind, time.Duration(durationMs)*time.Millisecond)
@@ -6110,6 +6159,11 @@ func (h *Handler) ResponsesCompact(c *gin.Context) {
 		durationMs := int(time.Since(start).Milliseconds())
 
 		if reqErr != nil {
+			if apiKeyModelRequestError(reqErr) != nil {
+				h.store.Release(account)
+				sendAPIKeyModelRequestQuotaError(c, reqErr)
+				return
+			}
 			retryable := isRetryableRequestErrorForContext(c.Request.Context(), reqErr, continuousRetryPolicy)
 			if kind := classifyTransportFailure(reqErr); retryable && shouldPenalizeTransportKind(kind) {
 				h.store.ReportRequestFailure(account, kind, time.Duration(durationMs)*time.Millisecond)
@@ -6697,6 +6751,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 			lastUpstreamCancel()
 		}
 		upstreamCtx, upstreamCancel := newDrainableUpstreamContext(c.Request.Context(), upstreamDrainTimeout)
+		upstreamCtx = context.WithValue(upstreamCtx, encryptedContentSessionKey{}, sessionIdentity.affinityID)
 		upstreamCtx = WithPayloadRuleIdentity(upstreamCtx, attemptIdentity)
 		lastUpstreamCancel = upstreamCancel
 		ttftGuard := newFirstTokenTimeoutGuard(currentFirstTokenTimeout(), upstreamCancel)
@@ -6734,6 +6789,12 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 		durationMs := int(time.Since(start).Milliseconds())
 
 		if reqErr != nil {
+			if apiKeyModelRequestError(reqErr) != nil {
+				ttftGuard.Stop()
+				h.store.Release(account)
+				sendAPIKeyModelRequestQuotaError(c, reqErr)
+				return
+			}
 			timedOut := ttftGuard.TimedOut()
 			ttftGuard.Stop()
 			if timedOut {
@@ -7054,7 +7115,42 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 			// 但继续读上游直到 response.completed/failed，以拿到准确 usage。
 			clientGone := false
 			var pendingFirstTokenChunks bytes.Buffer
+			// downstreamMu 串行化翻译写路径与其共享状态(clientGone/writeErr/
+			// wroteAnyBody/streamWriter):下游保活 goroutine 与翻译回调并发写
+			// 同一个 ResponseWriter,必须互斥。
+			var downstreamMu sync.Mutex
+			// 与 /v1/responses 同一套下游保活:首个内容帧之后上游长推理期间定期
+			// 写 SSE 注释,避免反代/CDN 把健康长流当空闲连接掐断(issue #623)。
+			// 缓冲式持续重试下 streamWriter 写的是私有缓冲,真实下游心跳由
+			// request 级 keepalive 负责,不再起第二个。
+			stopDownstreamKeepalive := func() {}
+			if !continuousRetryBuffersAttempts(continuousRetryPolicy) {
+				stopDownstreamKeepalive = startDownstreamSSEKeepalive(c.Request.Context(), downstreamSSEKeepaliveInterval, func() bool {
+					downstreamMu.Lock()
+					defer downstreamMu.Unlock()
+					if c.Request.Context().Err() != nil {
+						clientGone = true
+						return false
+					}
+					if clientGone {
+						return false
+					}
+					// 首个真实字节前不能写注释,否则会提前提交 HTTP 200,
+					// 破坏首包前 response.failed 的真实状态码与换号重试语义。
+					if !wroteAnyBody {
+						return true
+					}
+					if err := streamWriter.WriteSSEComment(downstreamSSEKeepaliveComment); err != nil {
+						writeErr = err
+						clientGone = true
+						return false
+					}
+					return true
+				})
+			}
 			readErr = readSSEStreamWithContinuousRetryKeepalive(c.Request.Context(), resp.Body, func(sseEvent string, data []byte) bool {
+				downstreamMu.Lock()
+				defer downstreamMu.Unlock()
 				parsed := gjson.ParseBytes(data)
 				eventType := normalizedUpstreamSSEEventType(sseEvent, data)
 				if eventType == "response.failed" {
@@ -7199,6 +7295,8 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 				}
 				return true
 			})
+			// stop 会等保活 goroutine 完整退出,之后的收尾写入不再有并发方。
+			stopDownstreamKeepalive()
 			// 仅在真的写过 body 时才做收尾 flush:flusher.Flush 会先提交 HTTP 200 header,
 			// 零写入时提前 flush 会让循环外的 c.JSON(4xx) 失效(status 已定型为 200)。
 			if writeErr == nil && wroteAnyBody {
@@ -7216,9 +7314,11 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 			var fullContent strings.Builder
 			var fullReasoning strings.Builder
 			var toolCalls []ToolCallResult
+			outputCollector := newResponseOutputCollector()
 			var finishReasonOverride string
 
 			readErr = readSSEStreamWithContinuousRetryKeepalive(c.Request.Context(), resp.Body, func(sseEvent string, data []byte) bool {
+				outputCollector.Add(data)
 				parsed := gjson.ParseBytes(data)
 				eventType := normalizedUpstreamSSEEventType(sseEvent, data)
 				ttftGuard.MarkProgress(eventType)
@@ -7246,7 +7346,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 					// arguments 若被截断，整次上游响应按协议错误处理，不能把坏调用
 					// 返回并在下一轮继续污染历史。
 					var toolErr error
-					toolCalls, toolErr = ExtractToolCallsFromOutputValidated(data)
+					toolCalls, toolErr = ExtractToolCallsFromOutputValidated(restoreMissingResponseOutputsInEvent(data, outputCollector.Items()))
 					if toolErr != nil {
 						terminalFailurePayload = malformedToolArgumentsFailurePayload(toolErr)
 					}
@@ -8508,7 +8608,7 @@ func (h *Handler) ListModels(c *gin.Context) {
 	// middleware (including older embedders); a real key always gets an
 	// isolated, read-only account snapshot.
 	if row := apiKeyRowFromContext(c); row != nil {
-		api.SendList(c, "list", h.scopedModels(ctx, row))
+		api.SendList(c, "list", collapseAntigravityModelChoices(h.scopedModels(ctx, row)))
 		return
 	}
 	modelIDs := h.supportedModelIDs(ctx)
@@ -8521,7 +8621,7 @@ func (h *Handler) ListModels(c *gin.Context) {
 			OwnedBy: "openai",
 		})
 	}
-	api.SendList(c, "list", models)
+	api.SendList(c, "list", collapseAntigravityModelChoices(models))
 }
 
 func (h *Handler) supportedModelIDs(ctx context.Context) []string {
@@ -8599,4 +8699,26 @@ func (h *Handler) supportedModelIDs(ctx context.Context) []string {
 		}
 	}
 	return models
+}
+
+// downstreamAuthorizationHeader is shared by authentication and per-key memory
+// namespaces so supported header forms cannot collapse into an anonymous key.
+func downstreamAuthorizationHeader(req *http.Request) string {
+	if req == nil {
+		return ""
+	}
+	if value := req.Header.Get("Authorization"); value != "" {
+		return value
+	}
+	if isResponsesWebSocketUpgradeRequest(req) {
+		if key := apiKeyFromWebSocketSubprotocol(req.Header.Get("Sec-WebSocket-Protocol")); key != "" {
+			return "Bearer " + key
+		}
+	}
+	for _, name := range []string{"x-api-key", "anthropic-auth-token"} {
+		if value := strings.TrimSpace(req.Header.Get(name)); value != "" {
+			return "Bearer " + value
+		}
+	}
+	return ""
 }

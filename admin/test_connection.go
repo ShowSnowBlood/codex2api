@@ -26,11 +26,15 @@ var batchTestWhamTimeout = 5 * time.Second
 
 // testEvent SSE 测试事件
 type testEvent struct {
-	Type    string `json:"type"`              // test_start | content | test_complete | error
+	Type    string `json:"type"`              // test_start | content | diagnostics | test_complete | error
 	Text    string `json:"text,omitempty"`    // 内容文本
 	Model   string `json:"model,omitempty"`   // 测试模型
 	Success bool   `json:"success,omitempty"` // 是否成功
 	Error   string `json:"error,omitempty"`   // 错误信息
+	// diagnostics 事件按渠道携带各自形态的诊断对象:Claude 原生 Messages 测连用
+	// diagnostics,Codex/Responses 测连用 codex_diagnostics,两者不会同时出现。
+	Diagnostics      *claudeTestDiagnostics `json:"diagnostics,omitempty"`
+	CodexDiagnostics *codexTestDiagnostics  `json:"codex_diagnostics,omitempty"`
 }
 
 type responsesTerminalOutcome uint8
@@ -142,8 +146,10 @@ func (h *Handler) TestConnection(c *gin.Context) {
 	// 构建最小测试请求体（参考 sub2api createOpenAITestPayload）
 	payload := buildConnectionTestPayload(h.store, testModel)
 	claudeSecurityCfg := h.store.ClaudeSecurityConfig()
+	claudeFingerprintMode := ""
 	if isClaudeAccount {
 		payload = buildClaudeConnectionTestPayload(h.store, testModel, claudeSecurityCfg)
+		claudeFingerprintMode = account.EffectiveClaudeFingerprintMode(h.store.ClaudeFingerprintModeDefault())
 	}
 
 	// 发送请求
@@ -151,27 +157,44 @@ func (h *Handler) TestConnection(c *gin.Context) {
 	var resp *http.Response
 	var reqErr error
 	if isClaudeAccount {
-		resp, reqErr = proxy.ExecuteClaudeMessagesRequest(c.Request.Context(), account, payload, h.store.ResolveProxyForAccount(account), c.Request.Header.Clone(), account.EffectiveClaudeFingerprintMode(h.store.ClaudeFingerprintModeDefault()), claudeSecurityCfg)
+		resp, reqErr = proxy.ExecuteClaudeMessagesRequest(c.Request.Context(), account, payload, h.store.ResolveProxyForAccount(account), c.Request.Header.Clone(), claudeFingerprintMode, claudeSecurityCfg)
 	} else if isOpenAIResponsesAccount {
 		resp, reqErr = proxy.ExecuteRelayStyleRequest(c.Request.Context(), account, payload, h.store.ResolveProxyForAccount(account), nil)
 	} else {
 		resp, reqErr = proxy.ExecuteRequest(c.Request.Context(), account, payload, "", h.store.ResolveProxyForAccount(account), "", nil, nil)
 	}
 	if reqErr != nil {
-		sendTestEvent(c, testEvent{Type: "error", Error: fmt.Sprintf("请求失败: %s", reqErr.Error())})
+		event := testEvent{Type: "error", Error: fmt.Sprintf("请求失败: %s", reqErr.Error())}
+		if isClaudeAccount {
+			event.Diagnostics = newClaudeTestRecorder(nil, testModel, claudeFingerprintMode, account.GetAccessToken(), start).finish()
+			event.Error = sanitizeClaudeTestText(event.Error, account.GetAccessToken())
+		} else {
+			failed := newCodexTestRecorder(nil, testModel, account, start)
+			event.CodexDiagnostics = failed.finish()
+			event.Error = sanitizeCodexTestText(event.Error, failed.secrets)
+		}
+		sendTestEvent(c, event)
 		return
 	}
 	defer resp.Body.Close()
 	if isClaudeAccount {
-		h.handleClaudeConnectionTest(c, account, resp, testModel, start, isTransient, restoreOnSuccess, &transientOutcome, id)
+		h.handleClaudeConnectionTest(c, account, resp, testModel, start, claudeFingerprintMode, isTransient, restoreOnSuccess, &transientOutcome, id)
 		return
 	}
+
+	// Codex/Responses 测连诊断:拿到响应头即先推一帧(状态码、用量窗口头),流结束后
+	// 再补最终帧(耗时、终态、usage、正文预览)。最终帧在终止事件之后,客户端要读到
+	// SSE 关闭再刷新账号快照。
+	recorder := newCodexTestRecorder(resp, testModel, account, start)
+	defer func() { sendTestEvent(c, testEvent{Type: "diagnostics", CodexDiagnostics: recorder.finish()}) }()
+	sendTestEvent(c, testEvent{Type: "diagnostics", CodexDiagnostics: recorder.details})
 
 	if resp.StatusCode != http.StatusOK {
 		if !isOpenAIResponsesAccount && !isTransient {
 			proxy.SyncCodexUsageState(h.store, account, resp)
 		}
 		errBody, _ := io.ReadAll(resp.Body)
+		recorder.observe(errBody)
 		errMsg := fmt.Sprintf("上游返回 %d: %s", resp.StatusCode, truncate(string(errBody), 500))
 		if !isTransient {
 			switch resp.StatusCode {
@@ -233,39 +256,41 @@ func (h *Handler) TestConnection(c *gin.Context) {
 	gotTerminal := false
 	sentTerminal := false
 	var lastUpstreamEvent []byte
+	emitContent := func(text string) {
+		hasContent = true
+		recorder.contentReceived()
+		sendTestEvent(c, testEvent{Type: "content", Text: text})
+	}
 	readErr := proxy.ReadSSEStream(resp.Body, func(data []byte) bool {
 		lastUpstreamEvent = append(lastUpstreamEvent[:0], data...)
+		recorder.observe(data)
 		eventType := gjson.GetBytes(data, "type").String()
 
 		switch eventType {
 		case "response.output_text.delta":
 			delta := gjson.GetBytes(data, "delta").String()
 			if delta != "" {
-				hasContent = true
-				sendTestEvent(c, testEvent{Type: "content", Text: delta})
+				emitContent(delta)
 			}
 		case "response.output_text.done":
 			if !hasContent {
 				text := gjson.GetBytes(data, "text").String()
 				if text != "" {
-					hasContent = true
-					sendTestEvent(c, testEvent{Type: "content", Text: text})
+					emitContent(text)
 				}
 			}
 		case "response.content_part.done":
 			if !hasContent {
 				text := gjson.GetBytes(data, "part.text").String()
 				if text != "" {
-					hasContent = true
-					sendTestEvent(c, testEvent{Type: "content", Text: text})
+					emitContent(text)
 				}
 			}
 		case "response.output_item.done":
 			if !hasContent {
 				text := extractOutputItemText(gjson.GetBytes(data, "item"))
 				if text != "" {
-					hasContent = true
-					sendTestEvent(c, testEvent{Type: "content", Text: text})
+					emitContent(text)
 				}
 			}
 		case "response.completed":
@@ -284,8 +309,7 @@ func (h *Handler) TestConnection(c *gin.Context) {
 			if !hasContent {
 				text := extractCompletedOutputText(data)
 				if text != "" {
-					hasContent = true
-					sendTestEvent(c, testEvent{Type: "content", Text: text})
+					emitContent(text)
 				}
 			}
 			if !hasContent {
@@ -394,22 +418,35 @@ func (h *Handler) handleClaudeConnectionTest(
 	resp *http.Response,
 	testModel string,
 	start time.Time,
+	fingerprintMode string,
 	isTransient bool,
 	restoreOnSuccess bool,
 	transientOutcome *string,
 	id int64,
 ) {
+	// For API Key accounts fingerprintMode already carries the account-level
+	// client-identity emulation mode (empty = passthrough), so it is reported
+	// as-is instead of being blanked.
+	recorder := newClaudeTestRecorder(resp, testModel, fingerprintMode, account.GetAccessToken(), start)
+	// The final diagnostics follow the terminal result; clients must drain the
+	// SSE response before refreshing the invalidated account snapshot.
+	defer func() { sendTestEvent(c, testEvent{Type: "diagnostics", Diagnostics: recorder.finish()}) }()
 	if resp == nil {
 		sendTestEvent(c, testEvent{Type: "error", Error: "Claude 上游未返回响应"})
 		return
 	}
+	sendTestEvent(c, testEvent{Type: "diagnostics", Diagnostics: recorder.details})
 	usageStore := h.store
 	if isTransient {
 		usageStore = nil
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-		message := fmt.Sprintf("上游返回 %d: %s", resp.StatusCode, truncate(string(body), 500))
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, claudeTestBodyLimit+1))
+		if len(body) > claudeTestBodyLimit {
+			recorder.capture.truncated = true
+		}
+		recorder.observe(body)
+		message := fmt.Sprintf("上游返回 %d: %s", resp.StatusCode, truncate(sanitizeClaudeTestText(string(body), recorder.accessToken), 500))
 		creditsRequired := false
 		if account.IsClaudeOAuth() {
 			creditsRequired = syncClaudeTestUsageState(usageStore, account, testModel, resp, body)
@@ -442,11 +479,12 @@ func (h *Handler) handleClaudeConnectionTest(
 	if account.IsClaudeOAuth() {
 		proxy.SyncClaudeUsageState(usageStore, account, resp)
 	}
-	status, detail := readClaudeMessagesStream(c.Request.Context(), resp, func(text string) {
+	status, detail := readClaudeMessagesStreamObserved(c.Request.Context(), resp, func(text string) {
 		if strings.TrimSpace(text) != "" {
+			recorder.contentReceived()
 			sendTestEvent(c, testEvent{Type: "content", Text: text})
 		}
-	})
+	}, recorder.observe)
 	if status != "success" {
 		if !isTransient {
 			applyClaudeConnectionStreamFailure(h, account, testModel, status, detail, resp)
@@ -454,7 +492,7 @@ func (h *Handler) handleClaudeConnectionTest(
 		if status == "rate_limited" && transientOutcome != nil && isTransient {
 			*transientOutcome = "rate_limited"
 		}
-		sendTestEvent(c, testEvent{Type: "error", Error: detail})
+		sendTestEvent(c, testEvent{Type: "error", Error: sanitizeClaudeTestText(detail, recorder.accessToken)})
 		return
 	}
 	if !isTransient && claudeConnectionTestShouldPreserveUsageCooldown(account, resp) {
@@ -487,7 +525,16 @@ func (h *Handler) handleClaudeConnectionTest(
 	} else {
 		h.store.RecordManualTestSuccess(account, time.Since(start))
 	}
-	sendTestEvent(c, testEvent{Type: "content", Text: fmt.Sprintf("\n\n--- 耗时 %dms ---", time.Since(start).Milliseconds())})
+	// 显式复探成功:该模型此前的模型级冷却(如 credits_required)已不成立,立即解除,
+	// 调度器无需等 30 分钟窗口自然到期。
+	if err := h.store.RestoreClaudeAccountModel(c.Request.Context(), account, testModel); err != nil {
+		sendTestEvent(c, testEvent{Type: "error", Error: "模型复探成功，但恢复模型清单失败"})
+		return
+	}
+	if account.ClaudeModelWasRejected(testModel) || account.IsModelRateLimited(testModel) {
+		h.store.ClearModelCooldown(account, testModel)
+	}
+	proxy.NoteClaudeGatedModelSuccess(h.store, account, testModel)
 	sendTestEvent(c, testEvent{Type: "test_complete", Success: true})
 }
 
@@ -818,6 +865,9 @@ func (h *Handler) connectionTestModelForAccount(ctx context.Context, account *au
 	if account != nil && account.IsClaudeOAuth() {
 		models := claudeProbeModelIDs(account)
 		if requested != "" {
+			if strings.HasPrefix(strings.ToLower(requested), "claude-") && account.ClaudeModelWasRejected(requested) {
+				return requested, nil
+			}
 			if h != nil && h.db != nil && account.DBID > 0 {
 				row, err := h.db.GetAccountByID(ctx, account.DBID)
 				if err == nil && row != nil {
@@ -836,9 +886,9 @@ func (h *Handler) connectionTestModelForAccount(ctx context.Context, account *au
 					}
 				}
 			}
-			if account.IsModelRateLimited(requested) {
-				return "", fmt.Errorf("该 Claude 模型当前不可用（模型级冷却）: %s", requested)
-			}
+			// 显式指定的模型不受模型级冷却(含 credits_required)阻拦:手工测试本身就是
+			// 操作者在主动复探(例如刚买了 credits / 想确认套餐),上游若仍拒绝会重新标记
+			// 冷却;若成功则由调用方清掉该模型的冷却。只有自动选模时才跳过冷却中的模型。
 			for _, model := range models {
 				if strings.EqualFold(strings.TrimSpace(model), requested) {
 					return strings.TrimSpace(model), nil
@@ -1383,6 +1433,7 @@ func (h *Handler) runSingleBatchTest(ctx context.Context, acc *auth.Account) (st
 			if status != "success" {
 				return "failed", msg
 			}
+			proxy.NoteClaudeGatedModelSuccess(h.store, acc, testModel)
 		} else if !acc.IsRelayStyle() {
 			usageState := proxy.SyncCodexUsageState(h.store, acc, resp)
 			applyUsageLimitedTestState(h.store, acc, usageState)

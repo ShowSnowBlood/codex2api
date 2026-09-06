@@ -96,6 +96,7 @@ func antigravityOAuthEndpointList() []string {
 // ExecuteAntigravityResponsesRequest adapts an OpenAI Responses request to the
 // Cloud Code v1internal Gemini envelope used by both Antigravity projects.
 func ExecuteAntigravityResponsesRequest(ctx context.Context, account *auth.Account, model string, body []byte, stream bool, proxyURL string) (*http.Response, error) {
+	resetUpstreamAttemptTrace(ctx)
 	if account == nil {
 		return nil, fmt.Errorf("antigravity account is nil")
 	}
@@ -148,7 +149,11 @@ func ExecuteAntigravityResponsesRequest(ctx context.Context, account *auth.Accou
 					req.Header.Set("x-goog-user-project", project)
 				}
 				var doErr error
-				resp, doErr = client.Do(req)
+				if err := ConsumeAPIKeyModelRequestQuota(ctx, fmt.Sprint(gemini["model"])); err != nil {
+					discardLastRetryable()
+					return nil, err
+				}
+				resp, doErr = doTracedUpstreamRequest(client, req, account, proxyURL)
 				if doErr != nil {
 					last = doErr
 					resp = nil
@@ -415,7 +420,10 @@ func executeAntigravityInteractionsRequest(ctx context.Context, account *auth.Ac
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", map[bool]string{true: "text/event-stream", false: "application/json"}[stream])
 	req.Header.Set("x-goog-api-key", apiKey)
-	return client.Do(req)
+	if err := ConsumeAPIKeyModelRequestQuota(ctx, wireModel); err != nil {
+		return nil, err
+	}
+	return doTracedUpstreamRequest(client, req, account, proxyURL)
 }
 
 func responsesToGeminiInternal(raw []byte, project, model string) (map[string]any, error) {
@@ -580,7 +588,9 @@ func responsesToGeminiInternal(raw []byte, project, model string) (map[string]an
 	if t, ok := in["temperature"].(float64); ok {
 		generationConfig["temperature"] = t
 	}
-	if thinkingBudget, enabled := antigravityGeminiThinkingBudget(model, wireModel, reasoning); enabled {
+	if level, enabled := antigravityGeminiThinkingLevel(model, wireModel, reasoning); enabled {
+		generationConfig["thinkingConfig"] = map[string]any{"thinkingLevel": level}
+	} else if thinkingBudget, enabled := antigravityGeminiThinkingBudget(model, wireModel, reasoning); enabled {
 		generationConfig["thinkingConfig"] = map[string]any{
 			"includeThoughts": true,
 			"thinkingBudget":  thinkingBudget,
@@ -820,6 +830,21 @@ func antigravityGeminiResolvedModel(model string, reasoning map[string]any) stri
 	return strings.TrimSpace(model)
 }
 
+// New tiered Flash uses a named level, not the older numeric budget ladder.
+// Fixed suffixes win over conflicting effort; bare models default to low.
+func antigravityGeminiThinkingLevel(requestedModel, wireModel string, reasoning map[string]any) (string, bool) {
+	if wireModel != "gemini-3.8-flash-tiered" {
+		return "", false
+	}
+	if variant, ok := antigravityResolvedVariant(requestedModel, reasoning); ok {
+		return strings.ToUpper(variant.level), true
+	}
+	if len(reasoning) == 0 {
+		return "LOW", true
+	}
+	return strings.ToUpper(antigravityGeminiReasoningTier(reasoning)), true
+}
+
 func antigravityGeminiThinkingBudget(requestedModel, wireModel string, reasoning map[string]any) (int, bool) {
 	var budget int
 	if _, ok := antigravityPublicModel(requestedModel); ok {
@@ -909,6 +934,8 @@ func antigravityGeminiThinkingBudgetCap(model string) int {
 func antigravityGeminiMaxOutputTokens(model string) int {
 	name := strings.ToLower(strings.TrimSpace(model))
 	switch {
+	case name == "gemini-3.8-flash-tiered":
+		return 65536
 	case strings.Contains(name, "claude"):
 		return 64000
 	case strings.Contains(name, "gpt-oss"):
